@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Ponte</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Ponte" id="appTitle">
+<meta name="theme-color" content="#1f8a4c">
+<style>
+
+:root { --bg:#f6f4ef; --card:#fff; --ink:#1d2228; --muted:#5d6670; --line:#e2ded5; --go:#1f8a4c; --stop:#c0392b;
+        --accent:#2a6fdb; --warn:#c77d10; --soft:#fff6e0; --mine:#dff3e6; --theirs:#eef1f5; }
+@media (prefers-color-scheme: dark) { :root { --bg:#14171a; --card:#1d2125; --ink:#eceff1; --muted:#a3adb6; --line:#2c3238;
+        --soft:#3a2f14; --mine:#1f3a2a; --theirs:#262c33; } }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+html { -webkit-text-size-adjust:100%; }
+body { margin:0; background:var(--bg); color:var(--ink); font:19px/1.6 Vazirmatn, Tahoma, "Segoe UI", system-ui, sans-serif;
+       font:clamp(18px, 1.1vw + 14px, 21px)/1.6 Vazirmatn, Tahoma, "Segoe UI", system-ui, sans-serif; }
+main { max-width:580px; margin:0 auto; padding:max(14px, env(safe-area-inset-top)) 16px calc(40px + env(safe-area-inset-bottom)); }
+body.incall main { max-width:1100px; }
+header { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:6px; }
+header b { font-size:1.05em; letter-spacing:.5px; color:var(--muted); }
+header small { color:var(--muted); font-size:.7em; }
+h1.room-name { font-size:1.6em; text-align:center; margin:10px 0 18px; line-height:1.3; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:18px; padding:16px; margin:14px 0; }
+.big { display:flex; align-items:center; justify-content:center; gap:10px; width:100%; min-height:76px; border:0; border-radius:18px;
+       font:inherit; font-size:1.25em; font-weight:700; color:#fff; background:var(--go); cursor:pointer; box-shadow:0 3px 0 rgba(0,0,0,.15); }
+.big:active { transform:translateY(2px); box-shadow:none; }
+.big.secondary { background:var(--accent); }
+.big.warn { background:var(--warn); }
+.hint { color:var(--muted); font-size:.85em; }
+.center { text-align:center; }
+.status { font-size:1em; font-weight:700; }
+.link { display:flex; gap:8px; align-items:center; margin-top:8px; }
+.link input, .field { flex:1; min-width:0; font:inherit; font-size:.85em; padding:12px; border:1px solid var(--line); border-radius:12px; background:var(--bg); color:var(--ink); }
+.link input.ltr { direction:ltr; font-family:monospace; font-size:.7em; }
+.link button, .smallbtn { padding:12px 16px; border-radius:12px; border:0; background:var(--accent); color:#fff; font:inherit; font-size:.85em; cursor:pointer; white-space:nowrap; }
+details > summary { cursor:pointer; padding:10px 0; font-weight:600; list-style-position:inside; }
+details.quiet > summary { color:var(--muted); font-weight:400; font-size:.85em; }
+
+
+#pushBox.ring-off { background:var(--soft); border:2px solid var(--warn); }
+#pushBox .ring-title { font-weight:700; font-size:1.1em; margin-bottom:4px; }
+#pushBox.ring-on { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 14px; background:transparent; border:1px dashed var(--line); }
+#pushBox.ring-on .ring-title { font-size:.85em; font-weight:600; color:var(--go); margin:0; }
+#pushBox.ring-on #pushHint { display:none; }
+#pushBox.ring-on #pushBtn { width:auto; min-height:0; padding:6px 12px; font-size:.75em; font-weight:400; background:transparent; color:var(--muted); border:1px solid var(--line); box-shadow:none; }
+
+
+.call-top { display:flex; align-items:center; justify-content:center; gap:12px; margin:4px 0 10px; text-align:center; }
+.bars { display:inline-flex; align-items:flex-end; gap:3px; height:24px; flex:none; }
+.bars i { width:6px; background:var(--line); border-radius:2px; }
+.bars i:nth-child(1) { height:25%; } .bars i:nth-child(2) { height:50%; } .bars i:nth-child(3) { height:75%; } .bars i:nth-child(4) { height:100%; }
+.bars.q1 i:nth-child(-n+1) { background:var(--stop); }
+.bars.q2 i:nth-child(-n+2) { background:var(--warn); }
+.bars.q3 i:nth-child(-n+3), .bars.q4 i { background:var(--go); }
+.stage { position:relative; width:100%; height:58vh; min-height:260px; max-height:760px; height:clamp(260px, 58vh, 760px); background:#0e1114; border-radius:20px; overflow:hidden; }
+.stage video { position:absolute; top:0; right:0; bottom:0; left:0; inset:0; width:100%; height:100%; object-fit:cover; background:#000; }
+@media (min-width:720px) { .stage #remoteView { object-fit:contain; } }
+.stage #selfView { top:auto; right:auto; bottom:12px; left:12px; inset:auto; bottom:12px; inset-inline-end:12px; width:28%; max-width:190px; height:auto; aspect-ratio:3/4;
+                   border:3px solid #fff; border-radius:14px; z-index:2; }
+#selfView.mirror { transform:scaleX(-1); }
+.stage .avatar { position:absolute; top:0; right:0; bottom:0; left:0; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; color:#fff; }
+.stage .avatar span { width:min(40vw, 170px); height:min(40vw, 170px); border-radius:50%; background:#2b3540; display:flex; align-items:center;
+                      justify-content:center; font-size:min(18vw, 80px); }
+.stage .avatar small { font-size:.85em; opacity:.85; }
+.controls { display:grid; grid-auto-flow:column; grid-auto-columns:1fr; gap:8px; margin-top:12px; }   
+.controls button { position:relative; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; min-height:76px;
+                   border-radius:18px; border:1px solid var(--line); background:var(--card); color:var(--ink); font:inherit; font-size:.8em; cursor:pointer; }
+.controls button b { font-size:1.6em; line-height:1.1; font-weight:400; }
+.controls button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+.controls button.end { background:var(--stop); color:#fff; border-color:var(--stop); }
+.controls button:disabled { opacity:.45; }
+.controls em { position:absolute; top:6px; inset-inline-end:10px; background:var(--stop); color:#fff; font-style:normal; font-size:.8em; min-width:22px; border-radius:11px; padding:0 6px; }
+@media (min-width:900px) {   
+  body.incall.chatopen #callGrid { display:grid; grid-template-columns:minmax(0, 1fr) 360px; gap:16px; align-items:start; }
+  body.incall.chatopen #chat { margin-top:0; }
+}
+@media (orientation:landscape) and (max-height:520px) {   
+  .stage { height:calc(100vh - 150px); }
+  .controls button { min-height:56px; }
+  h1.room-name { margin:4px 0 8px; }
+}
+
+
+.chat-list { max-height:44vh; overflow-y:auto; display:flex; flex-direction:column; gap:8px; padding:4px; }
+.msg { max-width:82%; padding:10px 14px; border-radius:16px; background:var(--theirs); align-self:flex-start; word-wrap:break-word; white-space:pre-wrap; }
+.msg.mine { background:var(--mine); align-self:flex-end; }
+.msg img { display:block; max-width:100%; max-height:260px; border-radius:10px; cursor:zoom-in; }
+.msg small { display:block; color:var(--muted); font-size:.7em; }
+.chat-input { display:flex; gap:8px; margin-top:10px; align-items:stretch; }
+.chat-input input[type=text] { flex:1; min-width:0; font:inherit; padding:12px; border-radius:14px; border:1px solid var(--line); background:var(--bg); color:var(--ink); }
+.chat-input button, .chat-input label { display:flex; align-items:center; padding:0 14px; border-radius:14px; border:0; background:var(--go); color:#fff; font:inherit; font-size:.9em; cursor:pointer; }
+.chat-input label { background:var(--accent); }
+
+
+.overlay { position:fixed; top:0; right:0; bottom:0; left:0; inset:0; z-index:50; display:flex; align-items:flex-start; justify-content:flex-start; padding:20px 20px 76px; background:rgba(10,14,18,.97); color:#fff;
+           overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; }
+
+.overlay > * { margin:auto; flex:none; max-width:100%; }
+
+.more-below { position:fixed; z-index:60; bottom:14px; bottom:calc(14px + env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%);
+              border:0; border-radius:22px; padding:9px 18px; font:inherit; font-size:.8em; font-weight:700; color:#fff; background:var(--accent);
+              box-shadow:0 4px 14px rgba(0,0,0,.35); cursor:pointer; animation:nudge 1.6s ease-in-out infinite; }
+@keyframes nudge { 0%,100% { transform:translateX(-50%) translateY(0); } 50% { transform:translateX(-50%) translateY(4px); } }
+@media (prefers-reduced-motion:reduce) { .more-below { animation:none; } }
+
+@media (max-width:380px), (orientation:portrait) and (max-height:620px) {
+  .big { min-height:58px; font-size:1.08em; border-radius:14px; }
+  .controls button { min-height:58px; }
+  .round { width:84px; height:84px; font-size:1.8em; }
+  .inc-box .avatar { width:104px; height:104px; font-size:50px; margin-bottom:12px; }
+  .stage { height:46vh; min-height:200px; }
+  h1.room-name { font-size:1.35em; margin:6px 0 12px; }
+}
+.inc-box { text-align:center; width:100%; max-width:440px; }
+.inc-box .avatar { width:150px; height:150px; margin:0 auto 18px; border-radius:50%; background:var(--go); display:flex; align-items:center; justify-content:center; font-size:70px; }
+.pulse { animation:pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 0%,100% { box-shadow:0 0 0 0 rgba(31,138,76,.7); } 50% { box-shadow:0 0 0 28px rgba(31,138,76,0); } }
+@media (prefers-reduced-motion:reduce) { .pulse { animation:none; } }
+.inc-title { font-size:1.5em; font-weight:700; line-height:1.35; }
+.inc-sub { opacity:.85; margin-top:6px; }
+.inc-actions { display:flex; justify-content:space-around; margin-top:42px; direction:ltr; }   
+.round { width:100px; height:100px; width:clamp(92px, 26vw, 120px); height:clamp(92px, 26vw, 120px); border-radius:50%; border:0; color:#fff; font:inherit; font-size:2.1em; cursor:pointer;
+         display:flex; flex-direction:column; align-items:center; justify-content:center; line-height:1.1; }
+.round span { font-size:.45em; font-weight:700; margin-top:4px; }
+.round.go { background:var(--go); } .round.stop { background:var(--stop); }
+.guide-box { max-width:460px; width:100%; color:var(--ink); }
+.g-title { font-size:1.15em; font-weight:700; margin-bottom:10px; }
+.g-mock { border:2px solid var(--line); border-radius:16px; padding:14px; margin:10px 0 14px; background:var(--bg); font-size:.85em; direction:ltr; text-align:left; }
+.g-mock .q { margin-bottom:10px; }
+.g-mock .btns { display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end; }
+.g-mock .btns span { padding:6px 12px; border-radius:10px; border:1px solid var(--line); color:var(--muted); }
+.g-mock .btns.stack { flex-direction:column; align-items:flex-end; }
+.g-mock .btns.stack span { margin-top:6px; }
+.g-mock .btns span.no { text-decoration:line-through; opacity:.7; }
+.g-mock .layer { font-size:.8em; color:var(--muted); margin:12px 0 4px; direction:rtl; text-align:right; }
+.g-mock .btns span.yes { background:var(--go); color:#fff; border-color:var(--go); font-weight:700; outline:4px solid rgba(31,138,76,.35); }
+.g-arrow { direction:rtl; text-align:right; color:var(--go); font-weight:700; margin-top:8px; }
+#bigPic img { max-width:100%; max-height:90vh; border-radius:10px; }
+ol.steps, ol.ladder { padding-inline-start:22px; margin:6px 0 0; }
+ol.steps li, ol.ladder li { margin:10px 0; }
+ol.steps li.step { display:flex; align-items:center; gap:12px; }
+.step-icon { flex:none; width:46px; height:46px; border-radius:12px; background:var(--bg); border:1px solid var(--line); display:flex; align-items:center; justify-content:center; font-size:1.4em; }
+.flash { animation:flash 1.6s ease-out 2; }
+@keyframes flash { 0% { box-shadow:0 0 0 0 rgba(42,111,219,.8); } 100% { box-shadow:0 0 0 18px rgba(42,111,219,0); } }
+.note { font-weight:600; }
+.mic-help { border:2px solid var(--warn); }
+.mic-help .ring-title { font-weight:700; font-size:1.1em; margin-bottom:4px; }
+.mic-help .big { margin-top:10px; }
+.warnline { border:2px solid var(--warn); font-weight:600; }
+#msgBtn { margin-top:12px; position:relative; }
+#msgBtn.fresh { background:var(--go); animation:pulse 1.2s ease-in-out infinite; }
+#msgBtn em { position:absolute; top:8px; left:12px; background:var(--stop); color:#fff; font-style:normal; font-size:.75em; min-width:26px; border-radius:13px; padding:0 7px; }
+.msg .st { color:var(--muted); }
+
+html.old .big > * + *, html.old .link > * + *, html.old .chat-input > * + *, html.old ol.steps li.step > * + * { margin-right:10px; }
+html.old .chat-list > * + * { margin-top:8px; }
+ol.ladder a { color:var(--accent); font-weight:700; }
+.diag { font-size:.75em; margin-top:14px; }
+.diag dl { display:grid; grid-template-columns:auto 1fr; gap:2px 12px; margin:8px 0 0; }
+.diag dt { color:var(--muted); }
+.diag dd { margin:0; direction:ltr; text-align:right; font-family:monospace; }
+footer { color:var(--muted); font-size:.7em; text-align:center; margin-top:24px; }
+</style>
+</head>
+<body>
+<main>
+  <header><b>Ponte</b><small id="ver"></small></header>
+
+  <section id="home" class="card" hidden>
+    <p>برای تماس، لینکی را که برایتان فرستاده‌اند باز کنید.</p>
+    <div id="pasteBox" hidden style="margin-top:14px">
+      <p class="hint">لینکی را که برایتان فرستاده‌اند این‌جا بچسبانید:</p>
+      <div class="link"><input id="pasteLink" class="ltr" placeholder="https://…#r=…"><button id="pasteGo">باز کن</button></div>
+    </div>
+  </section>
+
+  <section id="lobby" hidden>
+    <h1 class="room-name" id="roomName">…</h1>
+    <button class="big" id="join">📞 تماس بگیر</button>
+    <p class="note center" id="note" hidden></p>
+    <button class="big secondary" id="msgBtn">💬 <span id="msgLabel">پیام و عکس</span><em id="msgBadge" hidden>0</em></button>
+    <div id="lobbyChat"></div>
+    <div id="pushBox" class="card ring-off" hidden>
+      <div class="ring-title" id="pushTitle">🔔 زنگ این گوشی هنوز روشن نیست</div>
+      <p class="hint" id="pushHint"></p>
+      <button class="big warn" id="pushBtn">🔔 روشن کردن زنگ</button>
+      <button class="big warn" id="homeBtn" hidden>📲 نشانم بده چطور</button>
+    </div>
+  </section>
+
+  <section id="call" hidden>
+    <div class="call-top"><span id="bars" class="bars" title="کیفیت اتصال"><i></i><i></i><i></i><i></i></span><span class="status" id="status">…</span></div>
+    <p class="card warnline" id="peerNoMic" hidden>🎙 میکروفونِ طرف مقابل بسته است و صدایش نمی‌رسد، ولی صدای شما را می‌شنود. بگویید دکمهٔ سبز «روشن کردن میکروفون» را بزند و قدم‌های روی صفحه‌اش را انجام دهد.</p>
+    <div id="micHelp" class="card mic-help" hidden>
+      <div class="ring-title" id="mhTitle"></div>
+      <p class="hint" id="mhSub"></p>
+      <div id="mhSteps"></div>
+      <div class="link"><input id="mhLink" class="ltr" readonly hidden></div>
+      <button class="big" id="mhRetry">🎤 روشن کردن میکروفون</button>
+      <button class="big secondary" id="mhReload" hidden>🔄 دوباره بپرس</button>
+      <button class="big secondary" id="mhCopy" hidden>📋 کپی لینک</button>
+    </div>
+    <div id="callGrid">
+      <div>
+        <div class="stage" id="stage">
+          <div class="avatar" id="avatar"><span id="avatarText">🙂</span><small id="avatarHint">فقط صدا</small></div>
+          <video id="remoteView" playsinline autoplay hidden></video>
+          <video id="selfView" playsinline autoplay muted hidden></video>
+        </div>
+        <audio id="remoteAudio" autoplay></audio>
+        <p class="hint center" id="videoPaused" hidden>اینترنت ضعیف است؛ تصویر شما موقتاً متوقف شد تا صدا قطع نشود. خودش برمی‌گردد.</p>
+        <div class="controls">
+          <button id="mic" class="on"><b>🎤</b><span>صدای من</span></button>
+          <button id="cam"><b>📷</b><span>تصویر</span></button>
+          <button id="flip" hidden><b>🔄</b><span>چرخش</span></button>
+          <button id="chatBtn"><b>💬</b><span>پیام</span><em id="chatBadge" hidden>0</em></button>
+          <button id="hang" class="end"><b>⏹</b><span>پایان</span></button>
+        </div>
+      </div>
+      <div id="chat" class="card" hidden>
+        <div id="chatList" class="chat-list"></div>
+        <div class="chat-input">
+          <input id="chatText" type="text" placeholder="پیام بنویسید…" enterkeyhint="send">
+          <button id="chatSend">فرستادن</button>
+          <label>🖼 عکس<input id="chatPhoto" type="file" accept="image/*" hidden></label>
+        </div>
+        <p class="hint" id="chatHint"></p>
+      </div>
+    </div>
+    <details class="diag quiet" id="diagBox">
+      <summary>جزئیات فنی</summary>
+      <dl>
+        <dt>مسیر</dt><dd id="dPath">—</dd>
+        <dt>تأخیر رفت‌وبرگشت</dt><dd id="dRtt">—</dd>
+        <dt>ارسال / دریافت</dt><dd id="dRate">—</dd>
+        <dt>بستهٔ گم‌شده</dt><dd id="dLoss">—</dd>
+        <dt>مدت</dt><dd id="dTime">—</dd>
+        <dt>کیفیت</dt><dd id="dQual">—</dd>
+        <dt>صندوق‌ها</dt><dd id="dMb">—</dd>
+      </dl>
+      <div class="link"><button id="copyReport">کپی گزارش</button></div>
+    </details>
+  </section>
+
+  <section id="ladder" class="card">
+    <details id="ladderBox">
+      <summary>اگر وصل نشد: راه‌های دیگر</summary>
+      <ol class="ladder">
+        <li id="meetItem" hidden><a id="meetLink" target="_blank" rel="noopener">Google Meet</a> — گوشی طرف مقابل زنگ می‌خورد<span id="meetOld" hidden> (روی این آیفون کار نمی‌کند: Meet از iOS ۱۷ به بعد است)</span></li>
+        <li><a id="jitsiLink" target="_blank" rel="noopener">Jitsi Meet</a> — گوشی طرف مقابل زنگ می‌خورد؛ نفر اول شاید ورود بخواهد</li>
+        <li>FaceTime یا iMessage — اگر هر دو طرف آیفون دارید</li>
+        <li>پیام‌رسان «بله» — فقط برای احوال‌پرسی؛ حرف خصوصی نزنید</li>
+        <li>اگر اینترنت کاملاً قطع است: با تلفن معمولی زنگ بزنید</li>
+      </ol>
+    </details>
+  </section>
+
+  <section id="more" class="card" hidden>
+    <details id="homeGuideBox"><summary>➕ گذاشتن نماد تماس روی صفحهٔ گوشی</summary><div id="homeGuide"></div></details>
+    <details><summary>✏️ نامی که روی صفحه می‌بینید</summary>
+      <p class="hint">نامی که روی همین گوشی، روی زنگ و روی صفحه دیده می‌شود (مثلاً «مامان و بابا»). فقط روی همین گوشی می‌ماند.</p>
+      <div class="link"><input id="nameInput" class="field" maxlength="40"><button id="nameSave">ذخیره</button></div>
+    </details>
+    <details id="shareBox"><summary>🔗 فرستادن لینک تماس</summary>
+      <p class="hint">این لینک را برای خانواده بفرستید. نامی که آن‌ها روی صفحه و زنگ می‌بینند (مثلاً نام شما):</p>
+      <div class="link"><input id="peerName" class="field" maxlength="40" placeholder="نام برای طرف مقابل"></div>
+      <div class="link"><input id="roomLink" class="ltr" readonly><button id="copyLink">کپی</button></div>
+    </details>
+  </section>
+
+  <footer>صدا و تصویر ذخیره نمی‌شود؛ رمزگذاری‌شده و تا جای ممکن مستقیم بین دو طرف می‌رود. پیامی که بیرون از تماس فرستاده شود فقط تا دیده شدن (حداکثر ۶ ساعت) در صندوق می‌ماند و بعد پاک می‌شود. فقط عددهای کیفیت تماس، بی نام و نشانی، برای بهتر شدن برنامه نگه داشته می‌شود.</footer>
+</main>
+
+<div id="incoming" class="overlay" hidden>
+  <div class="inc-box">
+    <div class="avatar pulse">📞</div>
+    <div class="inc-title" id="incTitle">تماس دارید</div>
+    <div class="inc-sub" id="incSub"></div>
+    <div class="inc-actions">
+      <button id="decline" class="round stop">✕<span>رد</span></button>
+      <button id="answer" class="round go">📞<span>پاسخ</span></button>
+    </div>
+  </div>
+</div>
+
+<div id="guide" class="overlay" hidden>
+  <div class="card guide-box">
+    <div class="g-title" id="gTitle"></div>
+    <div class="g-mock" id="gMock"></div>
+    <p id="gText"></p>
+    <button class="big" id="gOk">متوجه شدم، ادامه</button>
+  </div>
+</div>
+
+<div id="bigPic" class="overlay" hidden><img id="bigPicImg" alt=""></div>
+
+<button id="moreBelow" class="more-below" type="button" hidden>⬇ ادامه در پایین</button>
+<script src="config.js"></script>
+<script src="quality.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

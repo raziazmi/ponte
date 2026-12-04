@@ -1,0 +1,1908 @@
+"use strict";
+
+
+
+
+
+
+
+
+
+
+(() => {
+  const C = window.PONTE_CONFIG, PQ = window.PonteQuality;
+  const $ = (id) => document.getElementById(id);
+  const show = (id, on = true) => { $(id).hidden = !on; };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const Q = new URLSearchParams(location.search);
+  const TEST = Q.has("test");
+  const RELAY = TEST && Q.has("relay");               
+  const ABC = "abcdefghijkmnpqrstuvwxyz23456789";
+  const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => ABC[b % 32]).join("");
+  const ROOM_RE = /^[a-z0-9]{12,40}$/;
+
+  const me = TEST && /^[a-z0-9]{10}$/.test(Q.get("me") || "") ? Q.get("me") : rnd(10);
+  let room = null, meet = null;
+  let pc = null, dc = null, vSender = null, local = null, camTrack = null, other = null, polite = false;
+  let noMic = false;                                 
+  const gone = new Set();                            
+  let peerAway = false;                              
+  let peerMicSeq = 0;                                
+  let makingOffer = false, ignoreOffer = false;
+  let helloTimer = null, statsTimer = null, failTimer = null, waitTimer = null, discTimer = null, ringTimer = null;
+  let connectedAt = 0, prev = null, last = null, wake = null, audioCtx = null;
+  let sess = null, joinedAt = 0, peered = false, peerRep = null, repTick = 0;
+  let mode = "idle", modeAt = 0;            
+  let hearing = null, peerSlow = null;              
+  let facing = "user", qc = null, level = PQ.START, ringer = null, seq = 0, rk = null, pushTimer = null, ghostTimer = null;
+  let lastFromPeer = 0, inc = null, byeTimer = null;
+  const seen = new Set();
+  const dbg = { mailSends: 0, dcSends: 0, polls: 0, levels: [], ringing: false };   
+  window.__ponte = dbg;
+
+  const setStatus = (t) => { $("status").textContent = t; };
+  let ladderAuto = false;   
+  const openLadder = () => { const b = $("ladderBox"); if (!b.open) { b.open = true; ladderAuto = true; } };
+  function setMode(m) { if (m !== mode) { mode = m; modeAt = Date.now(); } }
+
+  
+  function mailboxes() {
+    let list = C.MAILBOXES.filter((m) => m.url);
+    if (TEST && Q.get("mb"))                       
+      list = Q.get("mb").split(",").map((k) => (k === "dead" ? { kind: "cf", url: "http://127.0.0.1:9" }
+        : C.MAILBOXES.find((m) => m.kind === k))).filter((m) => m && m.url);
+    return list.map((m) => ({ ...m, after: 0, ok: null, downSince: 0, queue: [], busy: false, timer: null, polling: false }));
+  }
+  const MB = mailboxes();
+
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  let turn = null, turnAt = 0, turnAsk = null;
+  const TURN_OLD_MS = 20 * 60 * 1000, TURN_DEAD_MS = 100 * 60 * 1000;
+  const ICE_URL = /^turns?:turn\.cloudflare\.com:443\?transport=tcp$/;
+  const iceOk = (s) => Array.isArray(s) && s.length >= 1 && s.length <= 2 && s.every((x) => x && Array.isArray(x.urls) &&
+    x.urls.length > 0 && x.urls.every((u) => ICE_URL.test(u)) && typeof x.username === "string" && typeof x.credential === "string");
+  const turnLive = () => (turn && Date.now() - turnAt < TURN_DEAD_MS ? turn : []);
+  const turnOld = () => !turn || Date.now() - turnAt > TURN_OLD_MS;
+  const iceCfg = () => ({ iceServers: C.ICE.concat(turnLive()), ...(RELAY ? { iceTransportPolicy: "relay" } : {}) });
+  
+  
+  
+  
+  let warm = null;
+  const WARM_MS = 4 * 60 * 1000;
+  const cfgOf = (p) => { const c = iceCfg(); try { c.iceCandidatePoolSize = p.getConfiguration().iceCandidatePoolSize || 0; } catch (e) {   } return c; };
+  const warmOk = (w) => !!w && Date.now() - w.at < WARM_MS && (w.turn || !turnLive().length);
+  function warmUp() {
+    if (pc || !room || OLD_NEG || !window.RTCPeerConnection || warmOk(warm) || (TEST && Q.has("nowarm"))) return;
+    dropWarm();
+    try { warm = { pc: new RTCPeerConnection({ ...iceCfg(), iceCandidatePoolSize: 1 }), at: Date.now(), turn: turnLive().length > 0 }; dbg.warmed = (dbg.warmed || 0) + 1; }
+    catch (e) { warm = null; return; }
+    const w = warm;
+    setTimeout(() => { if (warm === w) dropWarm(); }, WARM_MS);   
+  }
+  function dropWarm() { if (warm) { try { warm.pc.close(); } catch (e) {   } warm = null; } }
+  function takeWarm() {
+    const w = warm; warm = null;
+    if (warmOk(w)) { dbg.warmUsed = (dbg.warmUsed || 0) + 1; return w.pc; }
+    if (w) { try { w.pc.close(); } catch (e) {   } }
+    return null;
+  }
+  function askTurn() {                                 
+    if (turnAsk) return turnAsk;
+    const r = room;
+    if (!r) return Promise.resolve(false);
+    if (TEST && Q.has("turnfail") && (dbg.turnFails || 0) < (Number(Q.get("turnfail")) || 1)) {   
+      dbg.turnFails = (dbg.turnFails || 0) + 1; return Promise.resolve(false);
+    }
+    turnAsk = roomKey(r).then((k) => new Promise((done) => {
+      const list = TEST && Q.get("ice") ? MB.filter((b) => b.kind === Q.get("ice")) : MB;   
+      let left = list.length, got = false;
+      if (!left) { done(false); return; }
+      list.forEach((b) => {
+        fetch(b.kind === "cf" ? `${b.url}/api/ice?rk=${k}` : `${b.url}?op=ice&rk=${k}`, { cache: "no-store" })
+          .then((x) => x.json())
+          .then((j) => {
+            if (got || room !== r || !j || !iceOk(j.ice)) return;
+            got = true; turn = j.ice; turnAt = Date.now(); dbg.turnFrom = b.kind; done(true);
+            if (pc && pc.setConfiguration) { try { pc.setConfiguration(cfgOf(pc)); } catch (e) {   } }
+            else if (!pc && warm) { dropWarm(); warmUp(); }   
+          })
+          .catch(() => {})
+          .finally(() => { if (--left === 0) done(got); });
+      });
+    })).catch(() => false).then((x) => { turnAsk = null; return x; });
+    return turnAsk;
+  }
+  let turnReady = Promise.resolve(false), turnRoom = null;   
+  const sendUrl = (b) => (b.kind === "cf" ? b.url + "/api/send" : b.url);
+  
+  
+  const lpWait = (b) => (b.kind === "gas" && C.LONG_POLL_MS && mode !== "connected" && mode !== "idle" ? C.LONG_POLL_MS : 0);
+  const recvUrl = (b, wait) => {
+    const q = `room=${room}&peer=${me}&after=${b.after}` + (wait ? `&wait=${wait}` : "");
+    return b.kind === "cf" ? `${b.url}/api/recv?${q}` : `${b.url}?op=recv&${q}`;
+  };
+  const payload = (b, body) => JSON.stringify(b.kind === "gas" ? { op: "send", room, peer: me, body } : { room, peer: me, body });
+  
+  
+  
+  const NOFOLLOW = { redirect: "manual" };
+  const taken = async (r) => r.type === "opaqueredirect" || (r.ok && !(await r.json().catch(() => ({ error: "json" }))).error);
+
+  async function timed(url, init, ms) {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), ms);
+    try { return await fetch(url, { ...init, signal: ac.signal }); } finally { clearTimeout(t); }
+  }
+  function mark(b, ok) {
+    if (ok) { b.ok = true; b.downSince = 0; return; }
+    if (!b.downSince) b.downSince = Date.now();
+    if (Date.now() - b.downSince > 10000) b.ok = false;
+  }
+
+  function post(msg) {                             
+    const live = MB.filter((b) => b.ok !== false);
+    for (const b of live.length ? live : MB) { b.queue.push(msg); flush(b); }
+    dbg.mailSends++;
+  }
+  
+  
+  let holdUntil = 0, holdTimer = null;
+  function hold(ms) { holdUntil = Date.now() + ms; clearTimeout(holdTimer); holdTimer = setTimeout(release, ms); }
+  function release() {
+    if (!holdUntil) return;
+    holdUntil = 0; clearTimeout(holdTimer); holdTimer = null;
+    for (const b of MB) flush(b);
+  }
+  async function flush(b) {                         
+    if (b.busy || !b.queue.length) return;          
+    if (b.kind === "gas" && holdUntil) return;      
+    b.busy = true;
+    const batch = b.queue.splice(0);
+    const body = JSON.stringify(batch.length === 1 ? batch[0] : { t: "multi", m: batch });
+    let ok = false;
+    for (let i = 0; i < 3 && !ok; i++) {
+      try {   
+        const r = await timed(sendUrl(b), { method: "POST", headers: { "Content-Type": "text/plain" }, body: payload(b, body),
+          ...(b.kind === "gas" ? NOFOLLOW : {}) }, 10000);
+        ok = await taken(r);                        
+      } catch (e) {   }
+      if (!ok) await sleep(600 * (i + 1));
+    }
+    mark(b, ok);
+    b.busy = false;
+    if (b.queue.length) flush(b);
+  }
+
+  function interval() {
+    if (mode === "negotiating" && Date.now() - modeAt > 30000) return C.POLL_MS.waiting;   
+    if (mode === "standby" && resumeFresh()) return C.POLL_MS.negotiating;   
+    return C.POLL_MS[mode] || 1000;
+  }
+  async function pollOne(b) {
+    b.timer = null;
+    if (!room || mode === "idle") return;
+    b.polling = true;
+    dbg.polls++;
+    const wait = lpWait(b);
+    b.lp = false;
+    try {
+      const r = await timed(recvUrl(b, wait), { cache: "no-store" }, 10000 + wait);
+      b.closed = r.status === 403;                  
+      if (!r.ok) throw new Error("recv " + r.status);
+      const j = await r.json();
+      if (j && j.error === "closed") { b.closed = true; throw new Error("closed"); }
+      const { now, rows } = j;
+      b.lp = !!(wait && j.w);                       
+      mark(b, true);
+      for (const row of rows || []) {
+        b.after = Math.max(b.after, row.id);
+        let m;
+        try { m = JSON.parse(row.body); } catch (x) { continue; }
+        if (m && m.t === "note" && typeof m.mid === "string") noteRow(b, row.id, m.mid);
+        for (const x of m && m.t === "multi" && Array.isArray(m.m) ? m.m : [m]) await deliver(row.peer, x, now - row.ts);
+      }
+    } catch (e) { mark(b, false); }
+    b.polling = false;
+    if (mode === "idle" || b.timer) return;
+    checkServers();
+    b.timer = setTimeout(() => pollOne(b), b.ok === false ? Math.max(interval(), 5000) : b.lp && lpWait(b) ? 0 : interval());
+  }
+  function startPolling() { for (const b of MB) if (!b.timer && !b.polling) pollOne(b); }
+  function kick() {                                 
+    for (const b of MB) if (b.timer) { clearTimeout(b.timer); b.timer = null; pollOne(b); }
+  }
+  function stopPolling() { for (const b of MB) { clearTimeout(b.timer); b.timer = null; } }
+  function checkServers() {
+    if (mode === "connected" || mode === "idle") return;
+    if (MB.length && MB.every((b) => b.closed)) {   
+      setStatus("این لینک باز نمی‌شود. لینک درست را از کسی که فرستاده بگیرید.");
+      return;
+    }
+    if (MB.length && MB.every((b) => b.ok === false)) {
+      setStatus("سرور در دسترس نیست — از «راه‌های دیگر» استفاده کنید");
+      openLadder();
+    }
+  }
+
+  async function deliver(from, m, age) {
+    if (!m || typeof m !== "object") return;
+    if (m.mid) { if (seen.has(m.mid)) return; seen.add(m.mid); if (seen.size > 5000) seen.clear(); }
+    try { await onSignal(from, m, age); } catch (e) { console.warn("signal", e); }
+  }
+
+  
+  function signal(msg, both = false) {
+    msg.mid = me + "." + ++seq;
+    const live = dc && dc.readyState === "open" && pc && pc.connectionState === "connected";
+    if (msg.to && live) {
+      try { dc.send(JSON.stringify(msg)); dbg.dcSends++; if (!both) return; } catch (e) {   }
+    }
+    post(msg);
+  }
+
+  async function onSignal(from, m, age) {
+    if (m.t === "hello") {
+      if (age > 20000) return;                       
+      if (gone.has(from)) return;                    
+      if (from === other) lastFromPeer = Date.now();  
+      if (mode === "standby") { ring(from); return; }
+      if (!local) return;
+      if (other && other !== from) {                  
+        if (pc && pc.connectionState === "connected") return;
+        resetPeer();
+      }
+      if (!other) startPeer(from);
+      return;
+    }
+    if (m.t === "decline") { if (age < 90000) onDecline(); return; }
+    if (m.t === "bye" && !m.to) {                     
+      if (age < 30000 && inc && !inc.via && (!ringer || ringer === from)) missed();
+      return;
+    }
+    if (m.t === "note") { onNote(from, m); return; }  
+    if (m.t === "got") { onGot(m); return; }
+    if (m.to !== me || !local) return;
+    if (gone.has(from)) return;                       
+    if (!other) startPeer(from);
+    if (from !== other) return;
+    lastFromPeer = Date.now();
+    if (m.t === "desc" || m.t === "cand") lastNeg = lastFromPeer;   
+    if (m.t === "chat" || m.t === "img") { onChat(m); return; }
+    if (m.t === "bye") {
+      if (m.end) { leave("طرف مقابل تماس را تمام کرد.", true); return; }   
+      setStatus("صفحهٔ طرف مقابل بسته شد. کمی منتظر می‌مانم…");             
+      gone.add(from);   
+      resetPeer();
+      setMode("waiting");
+      startHello(2000);                               
+      clearTimeout(byeTimer);
+      byeTimer = setTimeout(() => { if (local && !other && mode === "waiting") leave("طرف مقابل برنگشت؛ تماس تمام شد.", true); }, 60000);
+      return;
+    }
+    if (m.t === "rep") { peerRep = m.r; return; }
+    if (m.t === "slow") { peerSlow = { q: Number(m.q) || 0, at: Date.now() }; return; }   
+    if (m.t === "nomic") {                            
+      const n = Number(String(m.mid || "").split(".")[1]) || 0;
+      if (n > peerMicSeq) { peerMicSeq = n; show("peerNoMic", !m.off); dbg.peerNoMic = !m.off; }
+      return;
+    }
+    if (m.t === "cam") { if (!m.on) remoteVideo(false); return; }
+    if (m.t === "away" || m.t === "back") {           
+      peerAway = m.t === "away"; dbg.peerAway = peerAway;
+      if (mode === "connected") setStatus(peerAway ? "طرف مقابل از صفحهٔ تماس بیرون رفته؛ با برگشتنش تصویر برمی‌گردد." : "وصل شدید ✅");
+      return;
+    }
+    if (m.t === "desc") {
+      const d = m.d;
+      const collision = d.type === "offer" && (makingOffer || pc.signalingState !== "stable");
+      ignoreOffer = !polite && collision;
+      if (ignoreOffer) return;
+      try {
+        await setRemote(d);
+        if (d.type === "offer") {
+          if (TEST && Q.has("ansfail") && !dbg.ansFailed) { dbg.ansFailed = 1; throw new Error("test: answer refused"); }
+          await setLocal();
+        }
+      } catch (e) {
+        if (d.type !== "offer" || connectedAt || !pc) throw e;
+        console.warn("answer", e);
+        renew();
+        await setRemote(d);
+        
+        
+        for (const c of heard) await pc.addIceCandidate(c).catch(() => {});
+        await setLocal();
+      }
+      if (d.type === "offer") signal({ t: "desc", to: other, d: pc.localDescription });
+    } else if (m.t === "cand") {
+      if (!connectedAt) { heard.push(m.c); if (heard.length > 60) heard.shift(); }   
+      try { await pc.addIceCandidate(m.c); } catch (e) { if (!ignoreOffer) console.warn("cand", e); }
+    }
+  }
+
+  
+  
+  
+  
+  const UA0 = navigator.userAgent;
+  const verOf = (m) => (m ? Number(m[1]) * 100 + Number(m[2] || 0) : 0);   
+  const IOS_V = /iPhone|iPad|iPod/.test(UA0) ? verOf(UA0.match(/ OS (\d+)_(\d+)/)) : 0;
+  const SAFARI_V = IOS_V || (/Safari/.test(UA0) && !/Chrome|Chromium|CriOS|FxiOS|Edg|OPR|Android/.test(UA0) ? verOf(UA0.match(/Version\/(\d+)\.(\d+)/)) : 0);
+  const PCP = window.RTCPeerConnection ? RTCPeerConnection.prototype : {};
+  const OLD_NEG = (SAFARI_V > 0 && SAFARI_V < 1504) || !("restartIce" in PCP) || (!!PCP.setLocalDescription && PCP.setLocalDescription.length > 0);
+  dbg.oldNeg = OLD_NEG;
+  async function setLocal() {
+    if (!OLD_NEG) return pc.setLocalDescription();
+    return pc.setLocalDescription(pc.signalingState === "have-remote-offer" ? await pc.createAnswer() : await pc.createOffer());
+  }
+  async function setRemote(d) {
+    try { await pc.setRemoteDescription(d); } catch (e) {
+      if (!(d.type === "offer" && pc.signalingState === "have-local-offer")) throw e;
+      await pc.setLocalDescription({ type: "rollback" });   
+      await pc.setRemoteDescription(d);
+    }
+    if (sess && sess.sig == null) sess.sig = Math.max(0, Date.now() - sess.t0);   
+  }
+  function restart(any = false) {                     
+    if (!pc || (polite && !any)) return;
+    if (turnOld()) {                                   
+      const p = pc;
+      askTurn().then((got) => { if (got && pc === p && !/^(connected|completed)$/.test(p.iceConnectionState)) restart(any); });
+    }
+    if (typeof pc.restartIce === "function") { try { pc.restartIce(); } catch (e) {   } return; }
+    if (polite) return;
+    const p = pc;
+    p.createOffer({ iceRestart: true }).then((o) => p.setLocalDescription(o))
+      .then(() => { if (pc === p) signal({ t: "desc", to: other, d: p.localDescription }); }).catch(() => {});
+  }
+
+  
+  function startPeer(from) {
+    other = from;
+    polite = me > from;
+    peered = true;
+    setMode("negotiating"); kick();
+    sess = { t0: Date.now(), connAt: 0, setup: null, sig: null, failed: false, drops: 0, st: "new", rtts: [], video: false };
+    if (MB.some((b) => b.kind === "gas")) hold(C.GATHER_MS || 800);   
+    buildPc(takeWarm() || new RTCPeerConnection(iceCfg()));
+    if (turnOld()) askTurn();                          
+    if (noMic) signal({ t: "nomic", to: other });   
+    setStatus("در حال وصل شدن…");
+    lastFromPeer = 0; lastNeg = 0; heard = [];
+    clearTimeout(ghostTimer);              
+    ghostTimer = setTimeout(() => {
+      if (pc && pc.connectionState !== "connected" && !lastFromPeer) {
+        dbg.ghost = (dbg.ghost || 0) + 1;
+        resetPeer(); setMode("waiting"); setStatus("منتظر طرف مقابل…"); startHello();
+      }
+    }, 15000);                                      
+    clearTimeout(waitTimer);
+    waitTimer = setTimeout(notYet, 45000);
+  }
+
+  function buildPc(p) {                               
+    pc = p; vSender = null; localRelay = 0; stalls = 0;
+    dc = pc.createDataChannel("sig", { negotiated: true, id: 0 });   
+    
+    
+    const p0 = pc, peer = other;
+    dc.onmessage = (e) => { if (pc !== p0) return; let m; try { m = JSON.parse(e.data); } catch (x) { return; } deliver(peer, m, 0); };
+    pc.onicecandidate = (e) => {
+      if (!e.candidate) { release(); return; }        
+      if (TEST && Q.has("stallrelay") && stalls < (Number(Q.get("stallrelay")) || 1)) return;   
+      if (/ typ relay /.test(e.candidate.candidate || "")) localRelay++;
+      signal({ t: "cand", to: other, c: e.candidate });
+      if (holdUntil && / typ (srflx|relay) /.test(e.candidate.candidate || "")) setTimeout(release, 60);   
+    };
+    pc.onnegotiationneeded = async () => {
+      if (OLD_NEG && polite && !pc.remoteDescription) return;   
+      try {
+        makingOffer = true;
+        await setLocal();
+        signal({ t: "desc", to: other, d: pc.localDescription });
+      } catch (e) { console.warn("offer", e); } finally { makingOffer = false; }
+    };
+    pc.ontrack = (e) => attachRemote(e.track, e.streams[0]);
+    pc.onconnectionstatechange = onState;
+    let armed = false;
+    pc.onicegatheringstatechange = () => { if (pc === p0 && !armed && p0.iceGatheringState === "gathering") { armed = true; watchStall(p0); } };
+    for (const t of local.getTracks()) {
+      const s = pc.addTrack(t, local);
+      if (t.kind === "video") vSender = s;
+    }
+    if (!local.getAudioTracks().length) {           
+      try { pc.addTransceiver("audio", { direction: "sendrecv" }); } catch (e) {   }
+    }
+  }
+  
+  
+  
+  
+  
+  function renew() {
+    const old = pc;
+    old.ontrack = old.onicecandidate = old.onnegotiationneeded = old.onconnectionstatechange = old.onicegatheringstatechange = null;
+    if (dc) dc.onmessage = null;
+    try { old.close(); } catch (e) {   }
+    makingOffer = ignoreOffer = false;
+    buildPc(new RTCPeerConnection(iceCfg()));
+    dbg.renewed = (dbg.renewed || 0) + 1;
+  }
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  
+  const STALL_MS = 12000, STALL_MAX = 5;
+  let stallTimer = null, localRelay = 0, stalls = 0, heard = [];
+  
+  
+  
+  let lastNeg = 0;
+  const stallGoing = () => !connectedAt && !localRelay && stalls < STALL_MAX;
+  function notYet() {
+    if (!pc || pc.connectionState === "connected") return;
+    openLadder();
+    clearTimeout(waitTimer);
+    if (stallGoing() || Date.now() - lastNeg < 35000) {
+      setStatus("هنوز وصل نشده؛ دوباره تلاش می‌کنم… یا از «راه‌های دیگر» استفاده کنید");
+      waitTimer = setTimeout(notYet, 10000);
+    } else setStatus("وصل نشد — از «راه‌های دیگر» استفاده کنید");
+  }
+  function watchStall(p) {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      if (pc !== p || connectedAt || localRelay) return;
+      if (stalls >= STALL_MAX) { notYet(); return; }   
+      stalls++; dbg.stalls = (dbg.stalls || 0) + 1;
+      if (turnLive().length) restart(true);
+      else askTurn().then((got) => { if (got && pc === p && !connectedAt && p.iceConnectionState === "new") restart(true); });
+      watchStall(p);
+    }, STALL_MS + stalls * 4000);
+  }
+
+  function onState() {
+    const s = pc.connectionState;
+    if (sess) {
+      if (s === "connected" && !sess.connAt) { sess.connAt = Date.now(); sess.setup = sess.connAt - sess.t0; }
+      if (sess.st === "connected" && s !== "connected") sess.drops++;
+      if (s === "failed" && !sess.connAt) sess.failed = true;
+      sess.st = s;
+    }
+    if (s === "connected") {
+      clearTimeout(failTimer); clearTimeout(waitTimer); clearTimeout(discTimer); clearTimeout(ghostTimer); stopHello();
+      clearTimeout(pushTimer); pushTimer = null; ringStop(); markOut(false); clearTimeout(byeTimer);
+      setMode("connected");
+      connectedAt = connectedAt || Date.now();
+      setStatus("وصل شدید ✅");
+      if (ladderAuto) { $("ladderBox").open = false; ladderAuto = false; }
+      if (noMic && other) signal({ t: "nomic", to: other });
+      if (!qc) { qc = PQ.create(); level = qc.state.level; }
+      applyLevel(level);
+      startStats();
+    } else if (s === "disconnected") {
+      setMode("negotiating"); kick();
+      setStatus("اتصال ضعیف شد… دوباره وصل می‌کنم");
+      clearTimeout(discTimer);       
+      discTimer = setTimeout(() => { if (pc && pc.connectionState === "disconnected") restart(); }, 3000);
+    } else if (s === "failed") {
+      setMode("negotiating"); kick();
+      setStatus("اتصال قطع شد؛ دوباره تلاش می‌کنم…");
+      restart();
+      clearTimeout(failTimer);
+      failTimer = setTimeout(notYet, 20000);
+    }
+  }
+
+  function netChanged() {                            
+    if (pc && pc.connectionState !== "new" && pc.connectionState !== "closed") restart(true);
+  }
+
+  function resetPeer() {
+    endSession(); release();
+    if (pc) {
+      pc.ontrack = pc.onicecandidate = pc.onnegotiationneeded = pc.onconnectionstatechange = pc.onicegatheringstatechange = null;
+      if (dc) dc.onmessage = null;
+      pc.close();
+    }
+    pc = null; dc = null; vSender = null; other = null; makingOffer = ignoreOffer = false; prev = null; connectedAt = 0; qc = null; heard = []; hearing = peerSlow = null;
+    clearInterval(statsTimer); clearTimeout(failTimer); clearTimeout(waitTimer); clearTimeout(discTimer); clearTimeout(ghostTimer);
+    clearTimeout(stallTimer);
+    remoteVideo(false); imgParts = {}; bars(0); show("peerNoMic", false); peerMicSeq = 0; peerAway = false;
+    $("remoteAudio").srcObject = null;
+  }
+
+  function attachRemote(track, stream) {
+    const s = stream || new MediaStream([track]);
+    if (track.kind === "audio") {
+      $("remoteAudio").srcObject = s;
+      $("remoteAudio").play().catch(() => {});
+    } else {
+      const v = $("remoteView");
+      v.muted = true;                                 
+      v.srcObject = s;
+      remoteVideo(true);
+      v.play().catch(() => {});
+      track.onmute = () => remoteVideo(false);
+      track.onunmute = () => remoteVideo(true);
+      track.onended = () => remoteVideo(false);
+    }
+  }
+
+  
+  
+  
+  
+  
+  let vStill = 0, vLast = -1, aMute = 0, vMute = 0, camAt = 0, micAt = 0;
+  function heal(vFrames) {
+    if (!pc || pc.connectionState !== "connected" || document.visibilityState !== "visible" || !local) { vStill = aMute = vMute = 0; vLast = -1; return; }
+    const sendsVideo = !!camTrack && !!PQ.LEVELS[level].v;
+    vStill = sendsVideo && vLast >= 0 && vFrames === vLast ? vStill + 1 : 0; vLast = vFrames;
+    vMute = camTrack && camTrack.muted ? vMute + 1 : 0;
+    const a = local.getAudioTracks()[0];
+    aMute = a && a.muted ? aMute + 1 : 0;
+    const now = Date.now();                          
+    if (now - camAt > 15000 && camTrack && (camTrack.readyState === "ended" || vMute >= 3 || vStill >= 3)) { camAt = now; vStill = vMute = 0; reviveCam(); }
+    if (now - micAt > 15000 && a && !noMic && (a.readyState === "ended" || aMute >= 3)) { micAt = now; aMute = 0; reviveMic(); }
+  }
+  async function reviveCam() {
+    dbg.healCam = (dbg.healCam || 0) + 1;
+    const old = camTrack;
+    try { old.stop(); } catch (e) {   }
+    let st = null;
+    try { st = await getCam(facing); } catch (e) { return; }
+    if (camTrack !== old || !local) { st.getTracks().forEach((t) => t.stop()); return; }   
+    local.removeTrack(old);
+    camTrack = st.getVideoTracks()[0];
+    local.addTrack(camTrack);
+    if (vSender) await vSender.replaceTrack(camTrack).catch(() => {});
+    setSelf();
+  }
+  async function reviveMic() {
+    dbg.healMic = (dbg.healMic || 0) + 1;
+    const old = local.getAudioTracks()[0];
+    let st = null;
+    try { st = await getMic(); } catch (e) { return; }
+    const t = st.getAudioTracks()[0];
+    if (!t || !local || local.getAudioTracks()[0] !== old) { st.getTracks().forEach((x) => x.stop()); return; }
+    t.enabled = !old || old.enabled;
+    const x = pc && pc.getSenders().find((q) => q.track === old);
+    if (old) { try { old.stop(); } catch (e) {   } local.removeTrack(old); }
+    local.addTrack(t);
+    if (x) await x.replaceTrack(t).catch(() => {});
+  }
+
+  
+  const camH = () => { try { return (camTrack && camTrack.getSettings().height) || 0; } catch (e) { return 0; } };
+  async function applyLevel(L) {
+    level = L;
+    dbg.levels.push(L);
+    $("dQual").textContent = PQ.LEVELS[L].name;
+    show("videoPaused", !!camTrack && !PQ.LEVELS[L].v);
+    if (!pc) return;
+    for (const s of pc.getSenders()) {
+      const kind = s.track ? s.track.kind : s === vSender ? "video" : null;
+      if (!kind) continue;
+      const e = PQ.encodings(L, kind, camH());
+      const p = s.getParameters();
+      if (!p.encodings || !p.encodings.length) continue;   
+      Object.assign(p.encodings[0], e);
+      try { await s.setParameters(p); } catch (err) {       
+        try {
+          const q = s.getParameters();
+          if (q.encodings && q.encodings.length) {
+            q.encodings[0].maxBitrate = e.maxBitrate;
+            if ("active" in e) q.encodings[0].active = e.active;
+            await s.setParameters(q);
+          }
+        } catch (err2) {   }
+      }
+    }
+  }
+  function levelDrift() {                           
+    if (!pc) return false;
+    return pc.getSenders().some((s) => {
+      if (!s.track) return false;
+      const p = s.getParameters(), e = PQ.encodings(level, s.track.kind, camH());
+      if (!p.encodings || !p.encodings.length) return false;
+      return p.encodings[0].maxBitrate !== e.maxBitrate || (p.encodings[0].active !== false) !== e.active;
+    });
+  }
+
+  
+  function fakeAudio() {                             
+    const ac = new AC();
+    const o = ac.createOscillator();
+    const dst = ac.createMediaStreamDestination();
+    o.frequency.value = 440; o.connect(dst); o.start();
+    return dst.stream;
+  }
+  function fakeVideo(face) {                         
+    const c = Object.assign(document.createElement("canvas"), { width: 320, height: 240 });
+    const g = c.getContext("2d");
+    const bg = face === "environment" ? "#664422" : "#224466";
+    let x = 0;
+    const id = setInterval(() => { g.fillStyle = bg; g.fillRect(0, 0, 320, 240); g.fillStyle = "#fc3"; g.fillRect(x = (x + 7) % 280, 100, 40, 40); }, 100);
+    const st = c.captureStream(10);
+    const t = st.getVideoTracks()[0], stop = t.stop.bind(t);
+    t.stop = () => { clearInterval(id); stop(); };
+    return st;
+  }
+  async function getCam(face) {
+    if (TEST && !Q.has("dev")) return fakeVideo(face);   
+    
+    const base = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } };
+    try { return await navigator.mediaDevices.getUserMedia({ video: { ...base, facingMode: { exact: face } } }); }
+    catch (e) { return navigator.mediaDevices.getUserMedia({ video: { ...base, facingMode: face } }); }
+  }
+
+  
+  async function join(fromRing = false) {
+    hideIncoming(); note("");
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {   
+      note(IOS && STANDALONE ? "روی این آیفون تماس فقط از Safari کار می‌کند، نه از نماد صفحهٔ اصلی. Safari را باز کنید و Ponte را آن‌جا باز کنید."
+        : "این مرورگر تماس ندارد. صفحه را در Safari (آیفون) یا Chrome باز کنید.");
+      return;
+    }
+    show("lobby", false); show("call"); document.body.classList.add("incall");
+    $("callGrid").appendChild($("chat")); show("chat", false);
+    stageLayout();
+    warmUp();                                         
+    setStatus("در حال گرفتن میکروفون…");
+    if (!TEST) await guide("mic");
+    const t0 = Date.now();
+    try { local = await getMic(); noMic = false; }
+    catch (e) {   
+      local = new MediaStream(); noMic = true;
+      micHelp(e, Date.now() - t0);
+    }
+    $("mic").classList.toggle("on", !noMic);
+    keepAwake(true);
+    if (fromRing) swTell({ t: "done" });              
+    joinedAt = Date.now(); peered = false; dbg.rings = 0;
+    setMode("waiting");
+    setStatus(fromRing ? "در حال وصل شدن…" : "در حال زنگ زدن… منتظر جواب بمانید");
+    
+    
+    if (ringer && !turnLive().length && turnAsk) await Promise.race([turnAsk, sleep(2000)]);
+    if (ringer) { if (!pc) startPeer(ringer); ringer = null; }   
+    startHello();
+    startPolling(); kick();
+    if (!fromRing) { markOut(true); ringLater(); }
+  }
+
+  function startHello(every = 5000) {
+    stopHello();
+    const h = () => post({ t: "hello", mid: me + "." + ++seq });
+    h();
+    helloTimer = setInterval(h, every);
+  }
+  function stopHello() { clearInterval(helloTimer); helloTimer = null; }
+
+  
+  
+  function hangup() { if (room) store.del("ponte.resume." + room); leave(""); }
+  const resumeFresh = () => { const t = Number(store.get("ponte.resume." + room)) || 0; return t > 0 && Date.now() - t < 90000; };
+  function leave(why, quiet = false) {
+    if (!quiet) {
+      if (other) signal({ t: "bye", to: other, end: 1 }, true);
+      else if (local) post({ t: "bye", mid: me + "." + ++seq });
+    }
+    if (pushTimer || dbg.rings) ringStop();
+    markOut(false); clearTimeout(byeTimer); doneSoon();
+    resetPeer(); stopHello(); endWait(); hideIncoming();
+    clearTimeout(pushTimer); pushTimer = null;
+    setMode("idle"); stopPolling();
+    if (local) local.getTracks().forEach((t) => t.stop());
+    local = null; camTrack = null; noMic = false;
+    show("selfView", false); show("flip", false); show("videoPaused", false); show("micHelp", false); show("peerNoMic", false);
+    $("cam").classList.remove("on"); $("mic").classList.add("on");
+    keepAwake(false);
+    backToLobby();
+    note(why);
+    dbg.left = why || "self";
+  }
+  function backToLobby() {
+    show("call", false); document.body.classList.remove("incall", "chatopen");
+    $("lobbyChat").appendChild($("chat")); show("chat", false); $("chatBtn").classList.remove("on");
+    show("lobby"); bars(0); badge();
+    listen();
+  }
+  function note(t) { $("note").textContent = t || ""; show("note", !!t); }
+
+  
+  
+  
+  
+  
+  const MIC_C = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  let micDeny = TEST ? Number(Q.get("nomic") || 0) : 0;   
+  async function getMic() {
+    if (micDeny > 0) { micDeny--; const e = new Error("test: refused"); e.name = "NotAllowedError"; throw e; }
+    return TEST ? fakeAudio() : navigator.mediaDevices.getUserMedia({ audio: MIC_C, video: false });
+  }
+  const inApp = () => IOS && !STANDALONE && !/Safari\//.test(navigator.userAgent);   
+  function micHelp(e, ms) {
+    const name = (e && e.name) || "Error", asked = ms > 900;   
+    dbg.micErr = { name, ms, asked };
+    const busy = name === "NotReadableError" || name === "AbortError" || name === "TrackStartError";
+    let title = asked ? "«Don't Allow» زده شد؛ صدای شما نمی‌رسد" : "گوشی اجازهٔ میکروفون نداد؛ صدای شما نمی‌رسد";
+    let steps;
+    if (busy) {
+      title = "میکروفون دست برنامهٔ دیگری است";
+      steps = [["📞", "اگر تماس تلفنی یا واتس‌اپ باز است، آن را ببندید."], ["🎤", "بعد دکمهٔ سبز «روشن کردن میکروفون» را بزنید."]];
+    } else if (name === "NotFoundError") {
+      title = "میکروفونی پیدا نشد";
+      steps = [["🎧", "اگر هدفون یا میکروفون جدا دارید، وصلش کنید و دکمهٔ سبز را بزنید."]];
+    } else if (inApp()) {
+      title = "این صفحه باید در Safari باز شود";
+      steps = [["💬", "این صفحه داخل یک برنامهٔ دیگر (مثل تلگرام یا واتس‌اپ) باز شده و آن برنامه میکروفون نمی‌دهد."],
+        ["🧭", "در همین برنامه، دکمهٔ «⋯» یا نماد قطب‌نما را بزنید و «Open in Safari» (باز کردن در Safari) را بزنید."],
+        ["📋", "اگر نبود: «کپی لینک» را بزنید، Safari را باز کنید، بالای صفحه روی جای نشانی انگشت را نگه دارید و «Paste and Go» را بزنید."]];
+    } else if (DEV.ios && IOS_V && IOS_V < 1300) {
+      steps = [["⚙️", "برنامهٔ Settings (تنظیمات) را باز کنید، بعد Safari، و «Camera & Microphone Access» را روشن کنید."],
+        ["🔄", "به این‌جا برگردید و دکمهٔ آبی «دوباره بپرس» را بزنید؛ وقتی گوشی پرسید، «Allow» را بزنید."]];
+    } else if (DEV.ios) {
+      steps = [["🔄", "دکمهٔ آبی «دوباره بپرس» را بزنید. صفحه یک لحظه بسته و باز می‌شود و گوشی دوباره می‌پرسد؛ این بار «Allow» (اجازه دادن) را بزنید."]];
+      if (!STANDALONE) steps.push(["aA", "اگر نپرسید: بالای صفحه، کنار نشانی، «aA» را بزنید، بعد «Website Settings» (تنظیمات وب‌سایت)، بعد «Microphone» (میکروفون)، و آن را روی «Allow» (اجازه دادن) بگذارید. بعد دکمهٔ سبز را بزنید."]);
+      steps.push(["⚙️", "اگر باز هم نشد: برنامهٔ Settings (تنظیمات) را باز کنید، بعد Safari، پایین صفحه «Microphone» (میکروفون)، و آن را روی «Ask» (پرسیدن) یا «Allow» بگذارید."]);
+    } else if (DEV.android) {
+      steps = [["🔒", "بالای صفحه، کنار نشانی، نماد قفل یا تنظیمات را بزنید، بعد «Permissions» (اجازه‌ها)، و «Microphone» را روشن کنید. بعد دکمهٔ سبز را بزنید."],
+        ["⚙️", "اگر آن‌جا روشن بود: تنظیمات گوشی، بعد «Apps» (برنامه‌ها)، بعد Chrome، بعد «Permissions»، و «Microphone» را روی «Allow» بگذارید."]];
+    } else {
+      steps = [["🔒", "کنار نشانی، نماد قفل را بزنید، «Microphone» را روی «Allow» بگذارید و دکمهٔ سبز را بزنید."]];
+    }
+    $("mhTitle").textContent = "🎙 " + title;
+    $("mhSub").textContent = "تماس ادامه دارد و صدای طرف مقابل را می‌شنوید.";
+    $("mhSteps").textContent = ""; $("mhSteps").appendChild(stepsList(steps));
+    show("mhReload", DEV.ios && !inApp() && !busy);
+    show("mhCopy", inApp()); show("mhLink", false);
+    show("micHelp");
+    const box = $("micHelp"); box.classList.remove("flash"); void box.offsetWidth; box.classList.add("flash");
+  }
+  async function fixMic() {                           
+    const t0 = Date.now();
+    let tr;
+    try { tr = (await getMic()).getAudioTracks()[0]; } catch (e) { micHelp(e, Date.now() - t0); return false; }
+    if (!tr) return false;
+    if (!local) { tr.stop(); return false; }          
+    local.addTrack(tr);
+    noMic = false;
+    show("micHelp", false); $("mic").classList.add("on");
+    if (pc) {
+      const aud = pc.getTransceivers().filter((x) => x.receiver && x.receiver.track && x.receiver.track.kind === "audio" && !x.stopped);
+      const x = aud.find((y) => y.mid !== null && y.direction === "sendrecv" && !y.sender.track)
+        || aud.find((y) => y.mid !== null && !y.sender.track) || aud.find((y) => !y.sender.track);
+      try {
+        if (x) { if (x.direction !== "sendrecv") x.direction = "sendrecv"; await x.sender.replaceTrack(tr); }
+        else pc.addTrack(tr, local);
+      } catch (e) { pc.addTrack(tr, local); }
+    }
+    if (other) signal({ t: "nomic", to: other, off: 1 });
+    dbg.micFixed = (dbg.micFixed || 0) + 1;
+    return true;
+  }
+  function micReload() {                              
+    store.del("ponte.guided.mic");
+    history.replaceState(null, "", location.href.replace(/&again=\d+/, "") + "&again=" + Date.now());
+    location.reload();
+  }
+  function micCopy() {
+    const link = location.href.replace(/&again=\d+/, "");
+    const shown = () => { $("mhLink").value = link; show("mhLink"); $("mhLink").select(); };
+    try { navigator.clipboard.writeText(link).then(() => { $("mhCopy").textContent = "✓ کپی شد"; }, shown); } catch (e) { shown(); }
+  }
+
+  function toggleMic() {
+    if (noMic) { fixMic(); return; }
+    const t = local && local.getAudioTracks()[0];
+    if (!t) return;
+    t.enabled = !t.enabled;
+    $("mic").classList.toggle("on", t.enabled);
+  }
+
+  
+  
+  function remoteVideo(on) { show("remoteView", on); stageLayout(); }
+  function stageLayout() {
+    const rv = !$("remoteView").hidden;
+    show("avatar", !rv);
+    const n = named();
+    $("avatarText").textContent = n ? n.trim().slice(0, 1) : "🙂";
+    $("avatarHint").textContent = mode === "connected" ? "فقط صدا" : "";
+    dbg.stage = { remote: rv, self: !$("selfView").hidden };
+  }
+  function setSelf() {
+    $("selfView").srcObject = camTrack ? new MediaStream([camTrack]) : null;
+    $("selfView").classList.toggle("mirror", facing === "user");
+    show("selfView", !!camTrack); show("flip", !!camTrack);
+    $("cam").classList.toggle("on", !!camTrack);
+    stageLayout();
+  }
+
+  async function toggleCam() {
+    if (!local) return;
+    if (camTrack) {                                  
+      if (vSender) await vSender.replaceTrack(null).catch(() => {});
+      camTrack.stop(); local.removeTrack(camTrack); camTrack = null;
+      if (other) signal({ t: "cam", to: other, on: false });
+      setSelf(); show("videoPaused", false);
+      return;
+    }
+    if (!TEST) await guide("cam");
+    try {
+      const st = await getCam(facing);
+      camTrack = st.getVideoTracks()[0];
+      local.addTrack(camTrack);
+      setSelf();
+      if (pc) {
+        if (vSender) await vSender.replaceTrack(camTrack);
+        else vSender = pc.addTrack(camTrack, local);      
+        setTimeout(() => applyLevel(level), 1500);
+      }
+    } catch (e) {
+      setStatus("دوربین در دسترس نیست — اجازهٔ دوربین را در تنظیمات مرورگر بدهید");
+    }
+  }
+
+  async function flipCam() {                          
+    if (!camTrack) return;
+    const want = facing === "user" ? "environment" : "user";
+    const old = camTrack;
+    old.stop();                                       
+    let st = null;
+    try { st = await getCam(want); facing = want; } catch (e) { st = await getCam(facing).catch(() => null); }
+    local.removeTrack(old);
+    if (!st) { camTrack = null; if (vSender) vSender.replaceTrack(null).catch(() => {}); setSelf(); return; }
+    camTrack = st.getVideoTracks()[0];
+    local.addTrack(camTrack);
+    if (vSender) await vSender.replaceTrack(camTrack).catch(() => {});
+    setSelf();
+    dbg.facing = facing;
+  }
+
+  
+  
+  
+  function listen() {
+    if (!room || mode !== "idle" || document.visibilityState !== "visible") return;
+    setMode("standby");
+    startPolling(); kick();
+    warmUp();
+  }
+  function unlisten() { if (mode === "standby" && !inc) { setMode("idle"); stopPolling(); } }
+
+  const AC = window.AudioContext || window.webkitAudioContext;   
+  function unlockAudio() { try { audioCtx = audioCtx || new AC(); audioCtx.resume(); } catch (e) {   } }
+  function beep() {
+    if (!audioCtx || audioCtx.state !== "running") return;
+    const t0 = audioCtx.currentTime;
+    for (const [f, at] of [[480, 0], [620, 0.45]]) {   
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = f; g.gain.value = 0.25; o.connect(g); g.connect(audioCtx.destination);
+      o.start(t0 + at); o.stop(t0 + at + 0.4);
+    }
+  }
+  function ring(from) {                               
+    outHere().then((o) => {                           
+      if (o || mode !== "standby" || (declined.from === from && Date.now() - declined.at < 30000)) return;
+      ringer = from;
+      dbg.ringAt = Date.now();
+      showIncoming({});
+    });
+  }
+  async function outHere() {                          
+    if (!rk || !window.caches) return false;
+    try {
+      const h = await (await caches.open("ponte-rooms")).match(new URL("out/" + rk, location.href).href);
+      return !!h && Date.now() - Number(await h.text()) < 60000;
+    } catch (e) { return false; }
+  }
+  function showIncoming({ via = "" } = {}) {
+    inc = inc || { via, at: Date.now() };
+    if (via) inc.via = via;
+    inc.seen = Date.now();
+    
+    
+    if (!inc.via && resumeFresh()) { store.del("ponte.resume." + room); dbg.resumed = true; answer(); return; }
+    warmUp();
+    const n = named();
+    const who = n ? `«${n}»` : "";
+    $("incTitle").textContent = inc.via === "meet" ? `${who || "طرف مقابل"} در Google Meet منتظر شماست`
+      : inc.via === "jitsi" ? `${who || "طرف مقابل"} در Jitsi منتظر شماست` : who ? `${who} تماس می‌گیرد` : "📞 تماس دارید";
+    $("incSub").textContent = inc.via ? "با «پاسخ»، همان تماس باز می‌شود." : "";
+    show("incoming");
+    if (dbg.ringing) return;
+    dbg.ringing = true;
+    keepAwake(true);
+    let k = 0;
+    const tick = () => {
+      if (!inc || Date.now() - inc.seen > (inc.via ? 40000 : 25000)) { missed(); return; }   
+      beep();
+      if (navigator.vibrate) { try { navigator.vibrate([700, 300, 700]); } catch (e) {   } }
+      document.title = ++k % 2 ? "📞 تماس…" : pageTitle();
+    };
+    tick(); ringTimer = setInterval(tick, 2500);
+  }
+  function hideIncoming() {
+    clearInterval(ringTimer); ringTimer = null; dbg.ringing = false; inc = null;
+    show("incoming", false);
+    if (!document.title.startsWith("TEST")) document.title = pageTitle();
+    if (!local) keepAwake(false);
+  }
+  function missed() {
+    hideIncoming(); ringer = null;
+    note(`📵 یک تماس بی‌پاسخ ماند (ساعت ${new Date().toTimeString().slice(0, 5)}). برای زنگ زدن «تماس بگیر» را بزنید.`);
+  }
+  function answer() {
+    const via = inc && inc.via;
+    swTell({ t: "done" });
+    if (via) {                                        
+      const u = via === "meet" ? meetUrl() : jitsiUrl();
+      hideIncoming();
+      if (u && !window.open(u, "_blank", "noopener")) location.href = u;
+      return;
+    }
+    join(true);
+  }
+  const declined = { from: "", at: 0 };              
+  function decline() {
+    const was = inc;
+    declined.from = ringer || ""; declined.at = Date.now();
+    hideIncoming(); ringer = null;
+    swTell({ t: "done" });
+    if (was && !was.via && room) post({ t: "decline", mid: me + "." + ++seq });
+    dbg.declined = (dbg.declined || 0) + 1;
+  }
+  function onDecline() {                              
+    if (mode !== "waiting" || other) return;
+    clearTimeout(pushTimer); pushTimer = null;
+    dbg.gotDecline = true;
+    leave("طرف مقابل الان نمی‌تواند جواب بدهد. کمی بعد دوباره زنگ بزنید.");
+  }
+
+  
+  let wantAwake = false;
+  async function keepAwake(on) {
+    wantAwake = on;
+    if (!on) { if (wake) { wake.release().catch(() => {}); wake = null; } return; }
+    if (wake || !navigator.wakeLock || document.visibilityState !== "visible") return;
+    try {
+      wake = await navigator.wakeLock.request("screen");
+      wake.addEventListener("release", () => { wake = null; });
+    } catch (e) {   }
+  }
+  function onVisible() {
+    if (other && mode === "connected") signal({ t: document.visibilityState === "visible" ? "back" : "away", to: other });   
+    if (document.visibilityState !== "visible") { unlisten(); return; }
+    noteSeen();
+    if (wantAwake) keepAwake(true);                   
+    if (mode === "idle") listen(); else if (mode !== "connected") kick();
+    if (pc && (pc.connectionState === "disconnected" || pc.connectionState === "failed")) netChanged();
+    pushRefresh();
+  }
+
+  
+  
+  
+  
+  const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const STANDALONE = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+  const PUSH_OK = !!C.PUSH_KEY && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  const store = {
+    get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {   } },
+    del: (k) => { try { localStorage.removeItem(k); } catch (e) {   } },
+    keys: () => { try { return Object.keys(localStorage); } catch (e) { return []; } },
+  };
+  const today = () => new Date().toISOString().slice(0, 10);
+  const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+  const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const T = {
+    off: "با این کار، حتی وقتی این صفحه بسته است، تماس‌ها مثل تلفن چند بار پشت هم زنگ می‌زنند. فقط یک بار لازم است.",
+    on: "",
+    later: "",
+    denied: "اجازهٔ اعلان برای این صفحه بسته است. در تنظیمات مرورگر اعلان‌های این سایت را باز کنید و دوباره بزنید.",
+    error: "روشن نشد؛ کمی بعد دوباره بزنید. تا آن موقع، وقتی این صفحه باز است زنگ می‌زند.",
+    ios: "برای این‌که آیفون با صفحهٔ بسته هم زنگ بزند، اول Ponte را روی صفحهٔ اصلی گوشی بگذارید. چهار قدم است و فقط یک بار.",
+    old: "این گوشی زنگ با صفحهٔ بسته ندارد. وقتی منتظر تماس هستید، این صفحه را باز نگه دارید.",
+  };
+
+  async function roomKey(r) {
+    const h = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("ponte-ring:" + r)));
+    return Array.from(h.slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  function devTok() {
+    let t = store.get("ponte.tok." + rk);
+    if (!t) { t = rnd(16); store.set("ponte.tok." + rk, t); }
+    return t;
+  }
+  const ringIsOn = () => !!rk && store.get("ponte.ring." + rk) === "1";
+  const roomCacheKey = () => new URL("ring/" + rk, location.href).href;   
+  
+  
+  function doneSoon() {                              
+    if (!rk || !window.caches) return;                
+    const k = new URL("done/" + rk, location.href).href;   
+    caches.open("ponte-rooms").then((c) => c.match(k).then((h) => h && c.put(k, new Response(String(Date.now() - 90000))))).catch(() => {});
+  }
+  function markOut(on) {
+    if (!rk || !window.caches) return;
+    const k = new URL("out/" + rk, location.href).href;
+    caches.open("ponte-rooms").then((c) => (on ? c.put(k, new Response(String(Date.now()))) : c.delete(k))).catch(() => {});
+  }
+
+  
+  
+  async function toServer(path, body) {
+    const text = JSON.stringify(body);
+    const cfUp = cfAnswered || (!cfDownLately() && await probeCf());   
+    for (const b of MB.filter((x) => x.kind === "cf" && x.ok !== false && cfUp && x.answered !== false)) {
+      try {
+        const r = await timed(`${b.url}/api/${path}`, { method: "POST", headers: { "Content-Type": "text/plain" }, body: text }, 5000);
+        return { via: "cf", status: r.status, ...(await r.json().catch(() => ({}))) };
+      } catch (e) {   }
+    }
+    for (const b of MB.filter((x) => x.kind === "gas")) {
+      try {
+        const r = await timed(b.url, { method: "POST", headers: { "Content-Type": "text/plain" }, ...NOFOLLOW,
+          body: JSON.stringify(TEST ? { op: "fwd", path, body: text, test: 1 } : { op: "fwd", path, body: text }) }, 10000);
+        if (await taken(r)) return { via: "gas", ok: true };
+      } catch (e) {   }
+    }
+    return { error: "unreachable" };
+  }
+
+  async function subscription(reg) {
+    let s = await reg.pushManager.getSubscription();
+    const key = s && s.options && s.options.applicationServerKey;
+    if (s && key && b64(key) !== C.PUSH_KEY) { await s.unsubscribe().catch(() => {}); s = null; }   
+    return s || reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(C.PUSH_KEY) });
+  }
+  async function readyReg() {
+    const reg = await navigator.serviceWorker.register("sw.js");
+    await navigator.serviceWorker.ready;
+    return reg;
+  }
+  
+  const remember = async () => {
+    if (!rk) return;
+    const mb = C.MAILBOXES.filter((m) => m.url).map((m) => ({ kind: m.kind, url: m.url }));
+    await (await caches.open("ponte-rooms")).put(roomCacheKey(), new Response(JSON.stringify({ url: roomUrl(), name: named(), mb })));
+  };
+
+  
+  
+  const iosText = (v) => Math.floor(v / 100) + "." + (v % 100);
+  function pushUi(state) {
+    if (!room || !rk) { show("pushBox", false); return; }
+    show("homeBtn", false);
+    if (!PUSH_OK) {
+      show("pushBox", IOS); show("pushBtn", false);
+      $("pushBox").className = "card ring-off";
+      if (IOS && IOS_V && IOS_V < 1604) {
+        $("pushTitle").textContent = "🔕 این آیفون با صفحهٔ بسته زنگ نمی‌زند";
+        $("pushHint").textContent = `این آیفون iOS ${iosText(IOS_V)} دارد؛ زنگ با صفحهٔ بسته از iOS ۱۶٫۴ به بعد است. `
+          + "آیفون ۶، ۶s و ۷ به آن نمی‌رسند؛ آیفون ۸ و تازه‌تر با به‌روزرسانی می‌رسند: در Settings، بخش General، گزینهٔ Software Update. "
+          + "تا آن موقع: وقت قرار تماس، همین صفحه را باز و روشن نگه دارید (زنگ می‌زند)، یا FaceTime اگر طرف مقابل آیفون یا مک دارد، یا تلفن معمولی.";
+        dbg.push = "old-ios";
+        return;
+      }
+      $("pushTitle").textContent = "🔔 زنگ این گوشی هنوز روشن نیست";
+      $("pushHint").textContent = STANDALONE ? T.old : T.ios;
+      show("homeBtn", IOS && !STANDALONE);
+      dbg.push = STANDALONE ? "none" : "ios-home";
+      return;
+    }
+    const on = ringIsOn();
+    show("pushBox"); show("pushBtn");
+    $("pushBox").className = "card " + (on ? "ring-on" : "ring-off");          
+    $("pushTitle").textContent = on ? "🔔 زنگ این گوشی روشن است" : "🔔 زنگ این گوشی هنوز روشن نیست";
+    $("pushBtn").textContent = on ? "خاموش کردن" : "🔔 روشن کردن زنگ";
+    $("pushHint").textContent = state === "denied" || Notification.permission === "denied" ? T.denied
+      : state === "error" ? T.error : on ? T.on : T.off;
+    dbg.push = on ? "on" : "off";
+  }
+  async function pushToggle() {
+    const btn = $("pushBtn");
+    if (btn.disabled || !rk) return;
+    if (ringIsOn() && !TEST && !confirm("زنگ این گوشی برای این تماس خاموش شود؟")) return;
+    btn.disabled = true;
+    try { await (ringIsOn() ? pushOff() : pushOn()); } finally { btn.disabled = false; }
+  }
+  async function pushOn() {
+    let perm = Notification.permission;   
+    if (perm === "default") {
+      try { perm = await guide("notif", () => Notification.requestPermission()); } catch (e) { perm = Notification.permission; }
+    }
+    if (perm !== "granted") return pushUi("denied");
+    try {
+      const s = await subscription(await readyReg());
+      await remember();
+      const res = await toServer("sub", { rk, tok: devTok(), sub: s.toJSON() });
+      dbg.sub = res;
+      if (!res.ok) return pushUi("error");
+      store.set("ponte.ring." + rk, "1"); store.set("ponte.last", roomUrl());
+      store.set("ponte.subday." + rk, today() + " " + s.endpoint.slice(-24));
+      pushUi(res.via);
+    } catch (e) {
+      dbg.sub = { error: String(e) };
+      pushUi("error");
+    }
+  }
+  async function pushOff() {
+    const res = await toServer("sub", { rk, tok: devTok(), off: true });
+    dbg.sub = res;
+    store.del("ponte.ring." + rk); store.del("ponte.subday." + rk);
+    try { await (await caches.open("ponte-rooms")).delete(roomCacheKey()); } catch (e) {   }
+    if (!store.keys().some((k) => k.startsWith("ponte.ring."))) {     
+      try {
+        const reg = await navigator.serviceWorker.getRegistration();
+        const s = reg && await reg.pushManager.getSubscription();
+        if (s) await s.unsubscribe();
+      } catch (e) {   }
+    }
+    pushUi("off");
+  }
+  
+  
+  async function pushRefresh() {
+    if (!PUSH_OK || !ringIsOn() || Notification.permission !== "granted") return;
+    try {
+      const s = await subscription(await readyReg());
+      await remember();
+      const mark = today() + " " + s.endpoint.slice(-24);
+      if (store.get("ponte.subday." + rk) === mark) return;
+      const res = await toServer("sub", { rk, tok: devTok(), sub: s.toJSON() });
+      dbg.subRefresh = res;
+      if (res.ok) store.set("ponte.subday." + rk, mark);
+    } catch (e) {   }
+  }
+  
+  
+  function ringLater() {
+    clearTimeout(pushTimer);
+    let n = 0;
+    const go = async () => {
+      pushTimer = null;
+      if (mode !== "waiting" || !rk) return;            
+      markOut(true);
+      dbg.ringSent = await toServer("ring", { rk, tok: devTok() });
+      dbg.rings = (dbg.rings || 0) + 1;
+      if (++n < (C.RING_TIMES || 3) && mode === "waiting") pushTimer = setTimeout(go, C.RING_AGAIN_MS || 25000);
+      else if (mode === "waiting") pushTimer = setTimeout(() => {
+        pushTimer = null;
+        if (mode === "waiting") setStatus("جواب ندادند. می‌توانید منتظر بمانید، یا از «راه‌های دیگر» استفاده کنید.");
+      }, C.RING_AGAIN_MS || 25000);
+    };
+    
+    
+    const after = TEST && Q.get("ringms") ? Number(Q.get("ringms")) : !cfAnswered && cfDownLately() ? 0 : C.RING_AFTER_MS || 1000;
+    pushTimer = setTimeout(go, after);
+  }
+  
+  
+  
+  
+  
+  let cfAnswered = false, cfProbe = null;
+  const CF_DOWN = "ponte.cfdown";
+  const cfDownLately = () => Date.now() - Number(store.get(CF_DOWN) || 0) < 86400000;
+  function probeCf() {                                
+    if (cfProbe) return cfProbe;
+    const boxes = MB.filter((x) => x.kind === "cf");
+    cfProbe = Promise.all(boxes.map((b) => timed(`${b.url}/api/ping`, {}, 4000)
+      .then((r) => { b.answered = r.ok; }).catch(() => { b.answered = false; })))
+      .then(() => {
+        cfAnswered = boxes.some((b) => b.answered);
+        if (cfAnswered) store.del(CF_DOWN); else if (boxes.length) store.set(CF_DOWN, String(Date.now()));
+        dbg.cf = cfAnswered;
+        return cfAnswered;
+      });
+    return cfProbe;
+  }
+  function ringVia(via) {
+    if (!rk) return;
+    markOut(true);
+    const text = JSON.stringify({ rk, tok: devTok(), via });
+    const go = (u, body) => fetch(u, { method: "POST", headers: { "Content-Type": "text/plain" }, body, keepalive: true,
+      credentials: "omit" }).then((r) => r.json()).catch(() => ({ error: "unreachable" }));
+    const out = [];
+    for (const b of MB.filter((x) => x.kind === "cf" && x.ok !== false)) out.push(go(`${b.url}/api/ring`, text));
+    if (!cfAnswered && !MB.some((x) => x.kind === "cf" && x.ok === true))
+      for (const b of MB.filter((x) => x.kind === "gas"))
+        out.push(go(b.url, JSON.stringify(TEST ? { op: "fwd", path: "ring", body: text, test: 1 } : { op: "fwd", path: "ring", body: text })));
+    dbg.ringVia = null;
+    Promise.all(out).then((r) => { dbg.ringVia = { via, n: out.length, r }; });
+  }
+  function ringStop() {                               
+    if (!rk || !dbg.rings) return;
+    dbg.rings = 0;
+    for (const b of MB.filter((x) => x.kind === "cf" && x.ok !== false))
+      fetch(`${b.url}/api/ring`, { method: "POST", headers: { "Content-Type": "text/plain" }, keepalive: true, credentials: "omit",
+        body: JSON.stringify({ rk, tok: devTok(), stop: true }) }).catch(() => {});
+  }
+  
+  
+  function pickFromHash() {
+    const c = location.hash.match(/&chat=(\d{12,14})/);
+    if (c) {                                          
+      history.replaceState(null, "", location.href.replace(/&chat=\d+/, ""));
+      if (room && !local) { chatOpen(true); listen(); kick(); }
+      return true;
+    }
+    const a = location.hash.match(/&again=(\d{12,14})/);
+    if (a) {                                          
+      history.replaceState(null, "", location.href.replace(/&again=\d+/, ""));
+      if (room && !local && Date.now() - Number(a[1]) < 120000) { join(false); return true; }
+      return false;
+    }
+    const p = location.hash.match(/&(pick|inc)=(\d{12,14})(?:&via=(meet|jitsi))?/);
+    if (!p) return false;
+    history.replaceState(null, "", location.href.replace(/&(pick|inc)=\d+(&via=(meet|jitsi))?/, ""));
+    if (!room || local || Date.now() - Number(p[2]) > 120000) return false;
+    if (p[1] === "pick" && !p[3]) { join(true); return true; }
+    showIncoming({ via: p[3] || "" });
+    return true;
+  }
+  function swTell(m) {                                
+    try { if (rk && navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.controller.postMessage({ ...m, rk }); }
+    catch (e) {   }
+  }
+
+  
+  function startStats() { clearInterval(statsTimer); statsTimer = setInterval(stats, 2000); stats(); }
+
+  async function stats() {
+    if (!pc) return;
+    let r;
+    try { r = await pc.getStats(); } catch (e) { return; }
+    if (!pc) return;
+    let pair = null, outB = 0, inB = 0, lost = 0, got = 0, vid = false, lossOut = null, vFrames = 0, jbd = 0, jbe = 0;
+    r.forEach((s) => { if (s.type === "transport" && s.selectedCandidatePairId) pair = r.get(s.selectedCandidatePairId); });
+    if (!pair) r.forEach((s) => { if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") pair = s; });
+    const lc = pair && r.get(pair.localCandidateId), rc = pair && r.get(pair.remoteCandidateId);
+    r.forEach((s) => {
+      if (s.type === "outbound-rtp") outB += s.bytesSent || 0;
+      if (s.type === "outbound-rtp" && s.kind === "video") vFrames += s.framesEncoded || s.framesSent || 0;
+      if (s.type === "inbound-rtp") { inB += s.bytesReceived || 0; lost += Math.max(0, s.packetsLost || 0); got += s.packetsReceived || 0; }
+      if (s.type === "inbound-rtp" && s.kind === "audio") { jbd += s.jitterBufferDelay || 0; jbe += s.jitterBufferEmittedCount || 0; }
+      if (s.type === "remote-inbound-rtp" && s.fractionLost != null) lossOut = Math.max(lossOut || 0, s.fractionLost);
+      if ((s.type === "outbound-rtp" || s.type === "inbound-rtp") && s.kind === "video" && (s.bytesSent || s.bytesReceived)) vid = true;
+    });
+    const t = Date.now();
+    let up = 0, down = 0;
+    if (prev) { const dt = (t - prev.t) / 1000; up = ((outB - prev.out) * 8) / dt / 1000; down = ((inB - prev.inB) * 8) / dt / 1000; }
+    prev = { t, out: outB, inB };
+    const kind = (c) => (c ? `${{ host: "lan", srflx: "nat", prflx: "nat", relay: "relay" }[c.candidateType] || c.candidateType}/${
+      (c.candidateType === "relay" && c.relayProtocol) || c.protocol}` : "?");   
+    const relayed = !!((lc && lc.candidateType === "relay") || (rc && rc.candidateType === "relay"));
+    const rtt = pair && pair.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) : null;
+    const loss = got + lost > 0 ? (100 * lost) / (got + lost) : 0;
+    last = { path: `${kind(lc)} <-> ${kind(rc)}`, relayed, rtt, up: Math.round(up), down: Math.round(down),
+             loss: loss.toFixed(1), secs: connectedAt ? Math.round((t - connectedAt) / 1000) : 0, inB };
+    if (sess && sess.connAt) {
+      if (rtt != null && sess.rtts.length < 1800) sess.rtts.push(rtt);
+      Object.assign(sess, { t1: t, out: outB, inB, loss, path: last.path, relayed, video: sess.video || vid });
+    }
+    if (qc && pc.connectionState === "connected") {
+      hear(jbd, jbe);
+      const avail = pair && pair.availableOutgoingBitrate ? pair.availableOutgoingBitrate : 0;
+      const peer = peerSlow && Date.now() - peerSlow.at < 5000 ? peerSlow.q : 0;
+      const res = qc.step({ loss: lossOut, rtt, avail, video: !!camTrack, peer });
+      if (res.changed || levelDrift()) applyLevel(res.level);
+    }
+    heal(vFrames);
+    if (++repTick % 10 === 0) relayReport();
+    $("dPath").textContent = (relayed ? "رله · " : "مستقیم · ") + last.path;
+    $("dRtt").textContent = rtt == null ? "—" : rtt + " ms";
+    $("dRate").textContent = `${last.up} / ${last.down} kbps`;
+    $("dLoss").textContent = last.loss + " %";
+    $("dTime").textContent = last.secs + " s";
+    $("dMb").textContent = mbText();
+    bars(pc.connectionState !== "connected" ? 1 : rtt == null ? 3 : rtt < 250 && loss < 2 ? 4 : rtt < 500 && loss < 5 ? 3
+      : rtt < 900 && loss < 12 ? 2 : 1);
+    if (TEST && inB > 0 && last.secs >= 3) document.title = "TEST PASS " + last.path;
+  }
+  
+  
+  
+  
+  function hear(jbd, jbe) {
+    if (!hearing) hearing = { watch: PQ.watch(), jbd, jbe };
+    const dj = jbe - hearing.jbe, ms = dj > 0 ? ((jbd - hearing.jbd) / dj) * 1000 : NaN;
+    hearing.jbd = jbd; hearing.jbe = jbe;
+    const q = hearing.watch(ms);
+    if (q > 0 && dc && dc.readyState === "open" && other) {
+      try { dc.send(JSON.stringify({ t: "slow", to: other, q })); } catch (e) {   }
+    }
+    dbg.heardQ = q;
+  }
+  function bars(q) { $("bars").className = "bars q" + q; dbg.bars = q; }   
+  const mbText = () => MB.map((b) => `${b.kind} ${b.ok === true ? "✓" : b.ok === false ? "✗" : "?"}`).join(" · ");
+
+  function family() {
+    const ua = navigator.userAgent;
+    return { dev: /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : "desktop",
+             br: /CriOS|Chrome/.test(ua) ? "Chrome" : /Safari/.test(ua) ? "Safari" : /Firefox/.test(ua) ? "Firefox" : "other" };
+  }
+
+  
+  
+  
+  function summary(s) {
+    const ok = s.connAt > 0, span = ok && s.t1 ? (s.t1 - s.connAt) / 1000 : 0;
+    const r = s.rtts.slice().sort((a, b) => a - b);
+    const kbps = (bytes) => (span >= 2 ? Math.round((bytes * 8) / 1000 / span) : null);
+    return { v: C.VERSION, ...family(), test: TEST ? 1 : 0,
+      outcome: ok ? "connected" : s.failed ? "failed" : "timeout",
+      secs: Math.round((Date.now() - (ok ? s.connAt : s.t0)) / 1000),
+      setup_ms: s.setup, sig_ms: s.sig, ice_ms: ok && s.sig != null ? Math.max(0, s.setup - s.sig) : null,
+      path: s.path || null, relayed: s.relayed ? 1 : 0,
+      rtt: r.length ? r[r.length >> 1] : null, up: kbps(s.out || 0), down: kbps(s.inB || 0),
+      loss: s.loss == null ? null : Math.round(s.loss * 10) / 10, drops: s.drops, video: s.video ? 1 : 0 };
+  }
+  const reportReachable = () => { const cf = MB.find((b) => b.kind === "cf"); return !!cf && cf.ok !== false; };
+  function beacon(rec) {
+    const body = JSON.stringify(rec);
+    try { if (navigator.sendBeacon && navigator.sendBeacon(C.REPORT_URL, new Blob([body], { type: "text/plain" }))) return; }
+    catch (e) {   }
+    fetch(C.REPORT_URL, { method: "POST", body, keepalive: true }).catch(() => {});
+  }
+  function handOver(s) {
+    if (!dc || dc.readyState !== "open" || !other) return;
+    try { dc.send(JSON.stringify({ t: "rep", to: other, mid: me + "." + ++seq, r: summary(s) })); } catch (e) {   }
+  }
+  function relayReport() { if (sess && !reportReachable()) handOver(sess); }
+
+  function endSession() {
+    const s = sess;
+    sess = null;
+    if (s) { if (reportReachable()) beacon(summary(s)); else handOver(s); }
+    if (peerRep && reportReachable()) beacon(peerRep);
+    peerRep = null;
+  }
+
+  function endWait() {                                
+    if (joinedAt && !peered && Date.now() - joinedAt >= 15000 && reportReachable())
+      beacon({ v: C.VERSION, ...family(), test: TEST ? 1 : 0, outcome: "nopeer", secs: Math.round((Date.now() - joinedAt) / 1000) });
+    joinedAt = 0;
+  }
+
+  const dash = (x) => (x == null ? "-" : x);
+  function report() {
+    const { dev, br } = family();
+    const l = last || {};
+    return `Ponte ${C.VERSION} | ${new Date().toISOString().slice(0, 16)}Z | ${dev} ${br} | ` +
+      `${l.relayed ? "relay" : "direct"} ${l.path || "-"} | rtt ${dash(l.rtt)}ms | up ${dash(l.up)} down ${dash(l.down)} kbps | ` +
+      `loss ${dash(l.loss)}% | ${l.secs || 0}s | cam ${camTrack ? "on" : "off"} | level ${level} | mailbox ${mbText()} | ` +
+      `state ${pc ? pc.connectionState : "none"}`;
+  }
+
+  async function copy(text, btn) {
+    try { await navigator.clipboard.writeText(text); btn.textContent = "کپی شد ✓"; }
+    catch (e) { prompt("این متن را کپی کنید:", text); }
+  }
+
+  
+  
+  
+  
+  
+  const CHUNK = 12000;                                
+  const NOTE_CHUNK = 30000;                           
+  const NOTE_PIC = 120000;                            
+  const NOTE_KEEP = 6 * 3600 * 1000;
+  let unread = 0, imgParts = {}, noteParts = {};
+  const noteRows = [], gotNotes = new Set(), doneNotes = new Set(), mine = {};
+  const chatLive = () => !!(dc && dc.readyState === "open" && other && pc && pc.connectionState === "connected");
+  function chatOpen(on = $("chat").hidden) {
+    show("chat", on); document.body.classList.toggle("chatopen", on && !!local);
+    $("chatBtn").classList.toggle("on", on); $("msgBtn").classList.toggle("on", on);
+    if (on) { unread = 0; badge(); $("chatList").scrollTop = 1e9; }
+    $("chatHint").textContent = chatLive() ? "پیام و عکس مستقیم به طرف مقابل می‌رود و جایی ذخیره نمی‌شود."
+      : "طرف مقابل هر وقت Ponte را باز کند پیام را می‌بیند. پیام تا دیده شود (حداکثر ۶ ساعت) در صندوق می‌ماند و بعد پاک می‌شود.";
+    noteSeen();
+  }
+  function badge() {
+    for (const id of ["chatBadge", "msgBadge"]) { $(id).textContent = String(unread); show(id, unread > 0); }
+    $("msgBtn").classList.toggle("fresh", unread > 0);
+    $("msgLabel").textContent = unread > 0 ? "پیام تازه دارید — باز کنید" : "پیام و عکس";
+  }
+  function chatAdd(mine0, text, img, st) {
+    const d = document.createElement("div");
+    d.className = "msg" + (mine0 ? " mine" : "");
+    if (img) {
+      const im = new Image();
+      im.src = img; im.alt = "";
+      im.onclick = () => { $("bigPicImg").src = img; show("bigPic"); };
+      d.appendChild(im);
+    }
+    if (text) d.appendChild(document.createTextNode(text));
+    const t = document.createElement("small");
+    t.textContent = new Date().toTimeString().slice(0, 5);
+    const s0 = document.createElement("span"); s0.className = "st"; s0.textContent = st ? " " + st : "";
+    t.appendChild(s0);
+    d.appendChild(t);
+    $("chatList").appendChild(d); $("chatList").scrollTop = 1e9;
+    if (!mine0 && ($("chat").hidden || document.visibilityState !== "visible")) {
+      unread++; badge();
+      if (navigator.vibrate) { try { navigator.vibrate(150); } catch (e) {   } }
+    }
+    dbg.chat = (dbg.chat || 0) + 1;
+    return d;
+  }
+  const tick = (el, st) => { const x = el && el.querySelector(".st"); if (x) x.textContent = " " + st; };
+  function sendChat(m) { m.to = other; m.mid = me + "." + ++seq; dc.send(JSON.stringify(m)); dbg.dcSends++; }
+
+  
+  const sentKey = () => "ponte.sent." + room;
+  function sentList() { try { return JSON.parse(store.get(sentKey()) || "[]").filter((x) => Date.now() - x[1] < NOTE_KEEP); } catch (e) { return []; } }
+  function sentAdd(mid) { const l = sentList(); l.push([mid, Date.now()]); store.set(sentKey(), JSON.stringify(l.slice(-200))); }
+  const sentByMe = (mid) => mid.startsWith(me + ".") || sentList().some((x) => x[0] === mid);
+
+  async function sendNote(body) {                     
+    const text = JSON.stringify(body);                
+    const live = MB.filter((b) => b.ok !== false);
+    const res = await Promise.all((live.length ? live : MB).map(async (b) => {
+      for (let i = 0; i < 2; i++) {
+        try {
+          const r = await timed(sendUrl(b), { method: "POST", headers: { "Content-Type": "text/plain" }, body: payload(b, text) }, 15000);
+          if (r.ok && !(await r.json().catch(() => ({ error: "json" }))).error) { mark(b, true); return true; }
+        } catch (e) {   }
+        await sleep(800);
+      }
+      mark(b, false);
+      return false;
+    }));
+    dbg.noteSends = (dbg.noteSends || 0) + 1;
+    return res.some(Boolean);
+  }
+  function notePush() {                               
+    if (!rk) return;
+    toServer("ring", { rk, tok: devTok(), msg: true }).then((r) => { dbg.msgPush = r; });
+  }
+  async function noteOut(parts, el) {                 
+    let ok = true;
+    for (const b of parts) {
+      const mid = me + "." + ++seq;
+      sentAdd(mid); mine[mid] = el;
+      if (!(ok = await sendNote(Object.assign({ t: "note", mid }, b)))) break;
+    }
+    tick(el, ok ? "✓ فرستاده شد" : "✗ نرفت؛ دوباره بفرستید");
+    if (ok) notePush();
+  }
+
+  function chatSend() {
+    const t = $("chatText").value.trim();
+    if (!t || !room) return;
+    $("chatText").value = "";
+    if (chatLive()) { sendChat({ t: "chat", text: t.slice(0, 2000) }); chatAdd(true, t); return; }
+    noteOut([{ text: t.slice(0, 2000) }], chatAdd(true, t, null, "⏳"));
+  }
+  function shrink(file, px = 1280, max = 0) {         
+    return new Promise((res, rej) => {
+      const u = URL.createObjectURL(file), im = new Image();
+      im.onload = () => {
+        URL.revokeObjectURL(u);
+        let k = Math.min(1, px / Math.max(im.naturalWidth, im.naturalHeight)), out = "";
+        for (let i = 0; i < 8; i++) {
+          const c = Object.assign(document.createElement("canvas"), { width: Math.round(im.naturalWidth * k), height: Math.round(im.naturalHeight * k) });
+          c.getContext("2d").drawImage(im, 0, 0, c.width, c.height);
+          out = c.toDataURL("image/jpeg", max ? Math.max(0.3, 0.62 - i * 0.06) : 0.72);
+          if (!max || out.length <= max) break;
+          k *= 0.8;
+        }
+        res(out);
+      };
+      im.onerror = () => { URL.revokeObjectURL(u); rej(new Error("not an image")); };
+      im.src = u;
+    });
+  }
+  async function photoSend(file) {
+    if (!file || !room) return;
+    if (!chatLive()) {                                
+      const url = await shrink(file, 1024, NOTE_PIC);
+      const id = rnd(8), n = Math.ceil(url.length / NOTE_CHUNK), parts = [];
+      for (let i = 0; i < n; i++) parts.push({ pic: id, i, n, d: url.slice(i * NOTE_CHUNK, (i + 1) * NOTE_CHUNK) });
+      dbg.notePic = { n, len: url.length };
+      return noteOut(parts, chatAdd(true, "", url, "⏳"));
+    }
+    const url = await shrink(file);
+    const id = rnd(8), n = Math.ceil(url.length / CHUNK);
+    chatAdd(true, "", url);
+    for (let i = 0; i < n; i++) {
+      while (dc && dc.bufferedAmount > 256 * 1024) await sleep(40);   
+      if (!chatLive()) return;
+      sendChat({ t: "img", id, i, n, d: url.slice(i * CHUNK, (i + 1) * CHUNK) });
+    }
+  }
+  const IMG = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+  function onChat(m) {
+    if (m.t === "chat") { if (typeof m.text === "string" && m.text.trim()) chatAdd(false, m.text.slice(0, 2000)); return; }
+    if (typeof m.id !== "string" || !/^[a-z0-9]{8}$/.test(m.id) || !Number.isInteger(m.n) || m.n < 1 || m.n > 200
+        || !Number.isInteger(m.i) || m.i < 0 || m.i >= m.n || typeof m.d !== "string") return;
+    const p = imgParts[m.id] || (imgParts[m.id] = { n: m.n, got: 0, parts: [] });
+    if (p.parts[m.i] == null) { p.parts[m.i] = m.d; p.got++; }
+    if (p.got < p.n) return;
+    delete imgParts[m.id];
+    const url = p.parts.join("");
+    if (IMG.test(url)) chatAdd(false, "", url);
+  }
+
+  
+  function onNote(from, m) {
+    if (typeof m.mid !== "string" || m.mid.length > 40) return;
+    if (sentByMe(m.mid)) return;                      
+    if (typeof m.text === "string") {
+      if (!m.text.trim()) return;
+      gotNotes.add(m.mid);
+      chatAdd(false, m.text.slice(0, 2000));
+    } else {
+      if (typeof m.pic !== "string" || !/^[a-z0-9]{8}$/.test(m.pic) || !Number.isInteger(m.n) || m.n < 1 || m.n > 8
+          || !Number.isInteger(m.i) || m.i < 0 || m.i >= m.n || typeof m.d !== "string") return;
+      gotNotes.add(m.mid);
+      const k = from + m.pic, p = noteParts[k] || (noteParts[k] = { n: m.n, got: 0, parts: [] });
+      if (p.parts[m.i] == null) { p.parts[m.i] = m.d; p.got++; }
+      if (p.got < p.n) return;
+      delete noteParts[k];
+      const url = p.parts.join("");
+      if (IMG.test(url)) chatAdd(false, "", url);
+    }
+    dbg.notesIn = (dbg.notesIn || 0) + 1;
+    noteSeen();
+  }
+  function noteRow(b, id, mid) {                      
+    if (noteRows.some((r) => r.b === b && r.id === id)) return;
+    noteRows.push({ b, id, mid, del: false });
+    if (noteRows.length > 500) noteRows.splice(0, 100);
+    if (doneNotes.has(mid)) delRows();
+  }
+  function noteSeen() {                               
+    if (!$("chat").getClientRects().length || document.visibilityState !== "visible") return;   
+    const fresh = Array.from(gotNotes).filter((x) => !doneNotes.has(x));
+    if (!fresh.length) return;
+    fresh.forEach((x) => doneNotes.add(x));
+    delRows();
+    post({ t: "got", mids: fresh.slice(0, 100), mid: me + "." + ++seq });
+  }
+  function delRows() {
+    const by = new Map();
+    for (const r of noteRows) {
+      if (r.del || !doneNotes.has(r.mid)) continue;
+      r.del = true;
+      if (!by.has(r.b)) by.set(r.b, []);
+      by.get(r.b).push(r.id);
+    }
+    by.forEach((ids, b) => {
+      const body = b.kind === "gas" ? { op: "del", room, peer: me, ids: ids.slice(0, 60) } : { room, peer: me, ids: ids.slice(0, 60) };
+      timed(b.kind === "cf" ? b.url + "/api/del" : b.url, { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify(body) }, 15000)
+        .then((r) => r.json()).then((j) => { dbg.deleted = (dbg.deleted || 0) + (j.n || 0); }).catch(() => {});
+    });
+  }
+  function onGot(m) {                                 
+    if (!Array.isArray(m.mids)) return;
+    for (const x of m.mids) if (typeof x === "string" && mine[x]) tick(mine[x], "✓✓ دیده شد");
+    dbg.seenByOther = (dbg.seenByOther || 0) + 1;
+  }
+
+  
+  const UA = navigator.userAgent;
+  const DEV = { ios: IOS, android: /Android/.test(UA), samsung: /SamsungBrowser/.test(UA) };
+  const CHROME_V = Number((UA.match(/Chrome\/(\d+)/) || [])[1]) || 0;
+  const ANDROID_V = Number((UA.match(/Android (\d+)/) || [])[1]) || 0;
+  const GUIDE = {
+    notif: { title: "اجازهٔ زنگ", en: "send notifications",
+      text: "الان گوشی می‌پرسد که این صفحه می‌تواند خبر بدهد یا نه. دکمهٔ سبز («Allow» یا «اجازه دادن») را بزنید تا تماس‌ها زنگ بزنند." },
+    mic: { title: "اجازهٔ میکروفون", en: "use your microphone",
+      text: "الان گوشی اجازهٔ میکروفون را می‌پرسد تا صدای شما برسد. دکمهٔ سبز («Allow» یا «اجازه دادن») را بزنید." },
+    cam: { title: "اجازهٔ دوربین", en: "use your camera",
+      text: "الان گوشی اجازهٔ دوربین را می‌پرسد تا تصویر شما برسد. دکمهٔ سبز («Allow» یا «اجازه دادن») را بزنید." },
+  };
+  async function permState(kind) {
+    if (kind === "notif") return !("Notification" in window) ? "denied" : Notification.permission === "default" ? "prompt" : Notification.permission;
+    try { return (await navigator.permissions.query({ name: kind === "mic" ? "microphone" : "camera" })).state; }
+    catch (e) { return store.get("ponte.guided." + kind) ? "unknown" : "prompt"; }   
+  }
+  function promptLook(kind) {                          
+    const host = location.host, g = GUIDE[kind];
+    if (DEV.ios) return { q: kind === "notif" ? `“${named() || "Ponte"}” Would Like to Send You Notifications`
+      : `“${host}” Would Like to Access the ${kind === "mic" ? "Microphone" : "Camera"}`, b: ["Don’t Allow", "Allow"] };
+    
+    
+    
+    if (DEV.android && kind !== "notif" && CHROME_V >= 115) return { q: `${host} wants to ${g.en}`, stack: true, yes: 0, no: 1,
+      b: ["Allow while visiting the site  ·  هر بار که این سایت باز است", "Allow this time  ·  فقط همین یک بار", "Don’t allow  ·  نه"],
+      os: ANDROID_V >= 11 ? ["While using the app  ·  هنگام استفاده از برنامه", "Only this time  ·  فقط همین یک بار", "Don’t allow  ·  نه"] : null };
+    if (DEV.android && kind !== "notif") return { q: `${host} wants to ${g.en}`, b: ["Block", "Allow"],
+      os: ANDROID_V >= 11 ? ["While using the app  ·  هنگام استفاده از برنامه", "Only this time  ·  فقط همین یک بار", "Don’t allow  ·  نه"] : null };
+    if (DEV.android) return { q: `${host} wants to ${g.en}`, b: ["Don’t allow", "Allow"] };
+    return { q: `${host} wants to ${g.en}`, b: ["Block", "Allow"] };
+  }
+  
+  async function guide(kind, act, force = false) {    
+    const st = kind === "notif" || force ? "prompt" : await permState(kind);
+    if ((TEST && !force) || st !== "prompt") return act ? act() : undefined;
+    const g = GUIDE[kind], look = promptLook(kind);
+    $("gTitle").textContent = "یک لحظه: " + g.title;
+    const box = $("gMock");
+    box.textContent = "";
+    const q = document.createElement("div"); q.className = "q"; q.textContent = look.q; box.appendChild(q);
+    const mock = (labels, yes, no, stack) => {
+      const btns = document.createElement("div"); btns.className = "btns" + (stack ? " stack" : "");
+      labels.forEach((t, i) => { const s = document.createElement("span"); s.textContent = t; s.className = i === yes ? "yes" : i === no ? "no" : ""; btns.appendChild(s); });
+      box.appendChild(btns);
+      const arrow = document.createElement("div"); arrow.className = "g-arrow"; arrow.textContent = "☝️ فقط این دکمهٔ سبز را بزنید"; box.appendChild(arrow);
+    };
+    mock(look.b, look.yes == null ? look.b.length - 1 : look.yes, look.no, look.stack);
+    if (look.os) {                                    
+      const l = document.createElement("div"); l.className = "layer"; l.textContent = "ممکن است بعدش خود گوشی هم بپرسد:"; box.appendChild(l);
+      mock(look.os, 0, 1, true);
+    }
+    $("gText").textContent = g.text + (DEV.android && kind === "notif" ? " اگر گوشی دو بار پرسید، هر دو بار «Allow» را بزنید." : "")
+      + (DEV.android && kind !== "notif" ? " گزینه‌ای را بزنید که معنی «هر بار» دارد (Allow while visiting the site یا While using the app)."
+        + " «فقط همین یک بار» (Allow this time یا Only this time) را نزنید: آن‌وقت هر تماس دوباره می‌پرسد و دیرتر وصل می‌شود." : "");
+    show("guide");
+    return new Promise((res, rej) => {
+      $("gOk").onclick = () => {
+        show("guide", false);
+        store.set("ponte.guided." + kind, "1");
+        try { res(act ? act() : undefined); } catch (e) { rej(e); }
+      };
+    });
+  }
+
+  
+  
+  
+  const SHARE_SVG = '<svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path d="M12 3v12M7.5 7.5 12 3l4.5 4.5" fill="none" stroke="#2a6fdb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 10H6a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-9a1 1 0 0 0-1-1h-2" fill="none" stroke="#2a6fdb" stroke-width="2"/></svg>';
+  const ADD_SVG = '<svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4" fill="none" stroke="#1d2228" stroke-width="2"/><path d="M12 8v8M8 12h8" stroke="#1d2228" stroke-width="2" stroke-linecap="round"/></svg>';
+  function homeGuide() {
+    const n = named() || "Ponte";
+    let steps;
+    if (DEV.ios && STANDALONE) steps = ["این تماس همین حالا نماد خودش را روی صفحهٔ گوشی دارد."];
+    else if (DEV.ios && IOS_V && IOS_V < 1304) steps = [   
+      [SHARE_SVG, "در Safari، پایین صفحه دکمهٔ اشتراک‌گذاری را بزنید (مربع با فلش رو به بالا)."],
+      ["⭐", "«Add to Favorites» (افزودن به علاقه‌مندی‌ها) را بزنید و بعد «Save»."],
+      ["🧭", "از این به بعد Safari را باز کنید؛ Ponte در صفحهٔ اول Safari است. (روی این آیفون، نماد صفحهٔ اصلی میکروفون ندارد.)"]];
+    else if (DEV.ios) steps = [
+      [SHARE_SVG, "پایین صفحه در Safari (در Chrome بالای صفحه)، دکمهٔ اشتراک‌گذاری را بزنید: مربع با فلش رو به بالا."],
+      [ADD_SVG, "در فهرستی که باز می‌شود کمی پایین بروید و «Add to Home Screen» (افزودن به صفحهٔ اصلی) را بزنید."],
+      ["✏️", `نام را «${n}» بگذارید و بالا، «Add» را بزنید.`],
+      ["🔔", IOS_V && IOS_V < 1604 ? "از این به بعد تماس را از همان نماد باز کنید. (زنگ با صفحهٔ بسته روی این آیفون نیست.)"
+        : "گوشی به صفحهٔ اصلی می‌رود. نماد تازهٔ Ponte را بزنید و آن‌جا یک بار «روشن کردن زنگ» را بزنید."]];
+    else if (DEV.samsung) steps = ["پایین صفحه، منوی «≡» را بزنید.", "«Add page to» و بعد «Home screen» را بزنید.", `نام را «${n}» بگذارید و «Add» را بزنید.`];
+    else if (DEV.android) steps = ["بالای صفحه، سه نقطهٔ «⋮» را بزنید.", "«Add to Home screen» (افزودن به صفحهٔ اصلی) را بزنید.",
+      "اگر پرسید، «Create shortcut» (ساختن میان‌بر) را بزنید، نه Install؛ این‌طور هر لینک تماس نماد جدای خودش را دارد.",
+      `نام را «${n}» بگذارید و «Add» را بزنید.`];
+    else steps = ["روی کامپیوتر لازم نیست؛ این صفحه را نشانه‌گذاری (Bookmark) کنید."];
+    $("homeGuide").textContent = ""; $("homeGuide").appendChild(stepsList(steps));
+  }
+  function stepsList(steps) {                         
+    const ol = document.createElement("ol");
+    ol.className = "steps";
+    for (const st of steps) {                         
+      const li = document.createElement("li");
+      if (Array.isArray(st)) {
+        li.className = "step";
+        const i = document.createElement("span"); i.className = "step-icon";
+        if (st[0].startsWith("<svg")) i.innerHTML = st[0]; else i.textContent = st[0];
+        const t = document.createElement("span"); t.textContent = st[1];
+        li.appendChild(i); li.appendChild(t);
+      } else li.textContent = st;
+      ol.appendChild(li);
+    }
+    return ol;
+  }
+  function showHomeGuide() {                          
+    $("homeGuideBox").open = true;
+    $("homeGuideBox").scrollIntoView({ behavior: "smooth", block: "start" });
+    $("more").classList.remove("flash"); void $("more").offsetWidth; $("more").classList.add("flash");
+  }
+
+  
+  let linkName = "";
+  const dec = (x) => { try { return decodeURIComponent(x); } catch (e) { return ""; } };
+  const cleanName = (x) => String(x || "").replace(/[\u0000-\u001f<>"]/g, "").trim().slice(0, 40);
+  function readHash() {
+    const h = location.hash;
+    const r = h.match(/r=([a-z0-9]{12,40})/);
+    const m = h.match(/m=([a-z]{3}-[a-z]{4}-[a-z]{3})/);
+    const n = h.match(/[#&]n=([^&]{1,240})/);
+    room = r ? r[1] : TEST && ROOM_RE.test(Q.get("r") || "") ? Q.get("r") : null;
+    meet = m ? m[1] : null;
+    linkName = n ? cleanName(dec(n[1])) : "";
+  }
+  
+  const named = () => (room && (cleanName(store.get("ponte.name." + room)) || linkName)) || "";
+  const pageTitle = () => named() || "Ponte";
+  const base = () => location.origin + location.pathname + "#r=" + room + (meet ? "&m=" + meet : "");
+  const roomUrl = () => base() + (named() ? "&n=" + encodeURIComponent(named()) : "");
+  const shareUrl = () => { const p = cleanName(store.get("ponte.peer." + room)); return base() + (p ? "&n=" + encodeURIComponent(p) : ""); };
+  const meetUrl = () => (meet ? "https://meet.google.com/" + meet : C.MEET_URL || "");
+  const jitsiUrl = () => (room ? "https://meet.jit.si/p" + room : "");
+
+  function names() {
+    const n = named();
+    $("roomName").textContent = n ? `تماس با «${n}»` : "تماس خصوصی";
+    if (!document.title.startsWith("TEST")) document.title = pageTitle();   
+    $("appTitle").setAttribute("content", n || "Ponte");                    
+  }
+  function saveName() {
+    const n = cleanName($("nameInput").value);
+    if (n) store.set("ponte.name." + room, n); else store.del("ponte.name." + room);
+    names(); homeGuide(); stageLayout();
+    if (ringIsOn()) remember().catch(() => {});
+    $("nameSave").textContent = "ذخیره شد ✓";
+    setTimeout(() => { $("nameSave").textContent = "ذخیره"; }, 2000);
+  }
+
+  function render() {
+    readHash();
+    if (room && linkName && !store.get("ponte.name." + room)) store.set("ponte.name." + room, linkName);
+    show("home", !room); show("lobby", !!room); show("more", !!room); show("call", false);
+    show("pasteBox", !room);
+    rk = null; pushUi();
+    if (room) {
+      const r = room;
+      roomKey(r).then((k) => { if (room !== r) return; rk = k; pushUi(); setTimeout(pushRefresh, 3000); }).catch(() => {});
+      if (r !== turnRoom) { turnRoom = r; turn = null; turnReady = askTurn(); }   
+      probeCf();
+      $("roomLink").value = shareUrl();
+      $("peerName").value = store.get("ponte.peer." + room) || "";
+      $("nameInput").value = named();
+    }
+    names();
+    $("jitsiLink").href = jitsiUrl() || "https://meet.jit.si/p" + rnd(16);
+    const mu = meetUrl();
+    if (mu) $("meetLink").href = mu;
+    show("meetItem", !!mu);
+    show("meetOld", !!mu && IOS && IOS_V > 0 && IOS_V < 1700);   
+    homeGuide();
+    listen();
+  }
+
+  $("ver").textContent = "v" + C.VERSION;
+  if (window.CSS && CSS.supports && !CSS.supports("inset", "0")) document.documentElement.classList.add("old");   
+  window.addEventListener("hashchange", () => {
+    if (pc || local) return;
+    const was = room;
+    readHash();
+    if (room !== was) { hideIncoming(); ringer = null; if (mode === "standby") { setMode("idle"); stopPolling(); } render(); }
+    pickFromHash();
+  });
+  $("pushBtn").onclick = pushToggle;
+  $("homeBtn").onclick = showHomeGuide;
+  $("lobbyChat").appendChild($("chat"));            
+  $("msgBtn").onclick = () => chatOpen();
+  $("meetLink").addEventListener("click", () => ringVia("meet"));
+  $("jitsiLink").addEventListener("click", () => ringVia("jitsi"));
+  $("pasteGo").onclick = () => {
+    const v = $("pasteLink").value, r = v.match(/r=([a-z0-9]{12,40})/), m = v.match(/m=([a-z]{3}-[a-z]{4}-[a-z]{3})/), n = v.match(/[#&]n=([^&]{1,240})/);
+    if (r) location.hash = "r=" + r[1] + (m ? "&m=" + m[1] : "") + (n ? "&n=" + n[1] : "");
+  };
+  if (PUSH_OK) navigator.serviceWorker.addEventListener("message", (e) => {   
+    const d = e.data || {};
+    if (d.t === "pick" && typeof d.url === "string" && d.url.startsWith(location.origin + "/")) { location.href = d.url; return; }
+    if (d.t === "ring" && rk && d.rk === rk && !local) showIncoming({ via: d.via === "meet" || d.via === "jitsi" ? d.via : "" });
+    if (d.t === "msg" && rk && d.rk === rk) { listen(); kick(); }   
+  });
+  if (STANDALONE && !/r=/.test(location.hash)) {      
+    const last = store.get("ponte.last");
+    if (last && last.startsWith(location.origin + location.pathname + "#")) history.replaceState(null, "", last);
+  }
+  $("copyLink").onclick = (e) => copy(shareUrl(), e.target);
+  $("peerName").oninput = () => { store.set("ponte.peer." + room, cleanName($("peerName").value)); $("roomLink").value = shareUrl(); };
+  $("nameSave").onclick = saveName;
+  $("join").onclick = () => join(false);
+  $("answer").onclick = answer;
+  $("decline").onclick = decline;
+  $("mic").onclick = toggleMic;
+  $("mhRetry").onclick = fixMic; $("mhReload").onclick = micReload; $("mhCopy").onclick = micCopy;
+  dbg.fixMic = fixMic; dbg.noMic = () => noMic;
+  $("cam").onclick = toggleCam;
+  $("flip").onclick = flipCam;
+  $("hang").onclick = hangup;
+  $("chatBtn").onclick = () => chatOpen();
+  $("chatSend").onclick = chatSend;
+  $("chatText").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); chatSend(); } });
+  $("chatPhoto").onchange = (e) => { const f = e.target.files && e.target.files[0]; e.target.value = ""; photoSend(f).catch(() => {}); };
+  $("bigPic").onclick = () => show("bigPic", false);
+  $("copyReport").onclick = (e) => copy(report(), e.target);
+  
+  
+  
+  function scroller() {
+    const ov = Array.from(document.querySelectorAll(".overlay")).filter((o) => !o.hidden && o.getClientRects().length);
+    return ov.length ? ov[ov.length - 1] : null;
+  }
+  function moreCheck() {
+    const o = scroller();
+    const rest = o ? o.scrollHeight - o.clientHeight - o.scrollTop
+      : Math.max(document.documentElement.scrollHeight, document.body.scrollHeight) - window.innerHeight - (window.pageYOffset || 0);
+    const on = rest > 60 && document.visibilityState === "visible";
+    if ($("moreBelow").hidden === on) show("moreBelow", on);
+    dbg.moreBelow = on;
+  }
+  $("moreBelow").onclick = () => {
+    const o = scroller(), h = Math.round((o ? o.clientHeight : window.innerHeight) * 0.7);
+    try { (o || window).scrollBy({ top: h, behavior: "smooth" }); } catch (e) { if (o) o.scrollTop += h; else window.scrollBy(0, h); }
+    setTimeout(moreCheck, 450);
+  };
+  window.addEventListener("scroll", moreCheck, { passive: true, capture: true });
+  window.addEventListener("resize", moreCheck);
+  setInterval(moreCheck, 800);
+  document.addEventListener("pointerdown", unlockAudio, { once: true });   
+  document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("online", netChanged);
+  if (navigator.connection && navigator.connection.addEventListener) navigator.connection.addEventListener("change", netChanged);
+  window.addEventListener("pagehide", () => {
+    if (local && other && room) store.set("ponte.resume." + room, String(Date.now()));   
+    endSession(); endWait();
+    if (!other || !navigator.sendBeacon) return;
+    const bye = JSON.stringify({ t: "bye", to: other, mid: me + "." + ++seq });
+    if (dc && dc.readyState === "open") { try { dc.send(bye); } catch (e) {   } }
+    for (const b of MB) navigator.sendBeacon(sendUrl(b), new Blob([payload(b, bye)], { type: "text/plain" }));
+  });
+  if (TEST) {
+    dbg.peer = () => ({ me, other, gone: Array.from(gone) });
+    dbg.split = () => (sess && sess.connAt ? { setup: sess.setup, sig: sess.sig } : null);   
+    dbg.killCam = () => { if (camTrack) camTrack.stop(); return !!camTrack; };
+    dbg.killMic = () => { const t = local && local.getAudioTracks()[0]; if (t) t.stop(); return !!t; };
+    dbg.away = (on) => { if (other) signal({ t: on ? "away" : "back", to: other }); return !!other; };
+    dbg.guide = (k) => { guide(k, null, true); return true; };
+    dbg.forceLevel = (L) => { if (qc) qc.state.level = L; return applyLevel(L); };
+    dbg.params = () => (pc ? pc.getSenders().filter((x) => x.track).map((x) => ({ kind: x.track.kind, e: (x.getParameters().encodings || [])[0] || null })) : []);
+    dbg.state = () => ({ mode, level, facing, dc: dc ? dc.readyState : null, pc: pc ? pc.connectionState : null, mb: MB.map((b) => b.ok) });
+    dbg.rk = () => rk;
+    dbg.turn = () => (turn ? turn[0].urls : null);
+    dbg.audioIn = async () => {                     
+      let n = 0; if (pc) (await pc.getStats()).forEach((x) => { if (x.type === "inbound-rtp" && x.kind === "audio") n += x.bytesReceived || 0; });
+      return n;
+    };
+    dbg.chatSend = (t) => { $("chatText").value = t; chatSend(); };
+    dbg.chatText = () => Array.from($("chatList").querySelectorAll(".msg")).map((x) => x.firstChild.textContent || (x.querySelector("img") ? "[img]" : ""));
+    dbg.chatMarks = () => Array.from($("chatList").querySelectorAll(".msg.mine .st")).map((x) => x.textContent.trim());
+    dbg.mode = () => mode;
+    dbg.photo = async (w, h, noise) => {              
+      const c = Object.assign(document.createElement("canvas"), { width: w, height: h });
+      const g = c.getContext("2d"); g.fillStyle = "#2a6fdb"; g.fillRect(0, 0, w, h); g.fillStyle = "#fc3"; g.fillRect(w / 4, h / 4, w / 2, h / 2);
+      if (noise) {                                    
+        const d = g.getImageData(0, 0, w, h);
+        for (let i = 0; i < d.data.length; i += 4) { const v = (Math.random() * 255) | 0; d.data[i] = v; d.data[i + 1] = 255 - v; d.data[i + 2] = (v * 7) & 255; }
+        g.putImageData(d, 0, 0);
+      }
+      const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+      return photoSend(new File([blob], "t.png", { type: "image/png" }));
+    };
+  }
+  render();
+  if (!TEST || Q.has("idle") || Q.has("standby")) pickFromHash();
+  if (TEST && room) {
+    $("diagBox").open = true;
+    if (!Q.has("standby") && !Q.has("idle")) {
+      setTimeout(() => (RELAY ? turnReady.then(() => join(false)) : join(false)), 300);   
+      
+      
+      if (Q.has("cam")) setTimeout(function camWhenReady() { if (local) toggleCam(); else setTimeout(camWhenReady, 300); }, 1500);
+    }
+  }
+})();
