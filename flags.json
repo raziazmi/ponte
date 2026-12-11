@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "all": {
+    "pre": true,
+    "mb": {
+      "cf": true,
+      "gas": true,
+      "vx": true
+    }
+  },
+  "test": {
+    "mb": {
+      "vx": true
+    }
+  }
+}
